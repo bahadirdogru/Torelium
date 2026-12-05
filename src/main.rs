@@ -198,6 +198,9 @@ fn browser_args(profile: &Path, ext: &Path, socks_port: u16, locale: &str, accep
         // JS hooks it also applies inside workers and cannot be detected as a lie.
         "--fingerprinting-client-rects-noise".into(),
         "--fingerprinting-canvas-measuretext-noise".into(),
+        // The extension injects spoof.js into workers over chrome.debugger;
+        // without this Chromium shows a "started debugging" infobar.
+        "--silent-debugger-extension-api".into(),
         format!("--lang={locale}"),
         format!("--accept-lang={accept_languages}"),
         "--disable-background-networking".into(),

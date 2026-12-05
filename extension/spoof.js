@@ -105,8 +105,13 @@
     // UA, platform, client hints and languages are left native: spoofing them
     // from JS can never match the TLS/HTTP2/font stack underneath. Only values
     // that vary between machines of the same OS are randomised.
+    // The same file also runs inside workers (injected by background.js over
+    // CDP before the worker's own code), where there is no window/document and
+    // navigator is a WorkerNavigator.
+    const IS_WINDOW = typeof window !== 'undefined' && typeof document !== 'undefined';
+    const NavProto = (IS_WINDOW ? Navigator : WorkerNavigator).prototype;
     const realPlatform = Reflect.apply(
-        Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get, navigator, []);
+        Object.getOwnPropertyDescriptor(NavProto, 'platform').get, navigator, []);
     const os = /^Mac/.test(realPlatform) ? 'mac' : /^Win/.test(realPlatform) ? 'win' : 'linux';
 
     const GPUS = {
@@ -140,81 +145,82 @@
     };
 
     // === NAVIGATOR / SCREEN ==================================================
-    // Content scripts never run inside workers, so these two would disagree with
-    // what a Worker reports. Current Helium already noises hardwareConcurrency
-    // natively (consistently in workers too), so the Rust launcher leaves both
-    // alone; the PS1 launcher pins an older Helium and keeps the JS values.
+    // Current Helium already noises hardwareConcurrency natively, so the Rust
+    // launcher leaves both alone; the PS1 launcher pins an older Helium and
+    // keeps the JS values (worker injection keeps them consistent there too).
     if (!__TORE_NATIVE__) {
-        replaceGetter(Navigator.prototype, 'hardwareConcurrency', () => profile.cores);
-        replaceGetter(Navigator.prototype, 'deviceMemory', () => profile.memory);
+        replaceGetter(NavProto, 'hardwareConcurrency', () => profile.cores);
+        replaceGetter(NavProto, 'deviceMemory', () => profile.memory);
     }
 
-    const [sw, sh] = profile.screen;
-    replaceGetter(Screen.prototype, 'width', () => sw);
-    replaceGetter(Screen.prototype, 'height', () => sh);
-    replaceGetter(Screen.prototype, 'availWidth', () => sw);
-    replaceGetter(Screen.prototype, 'availHeight', () => sh - profile.taskbar);
-    replaceGetter(Screen.prototype, 'colorDepth', () => 24);
-    replaceGetter(Screen.prototype, 'pixelDepth', () => 24);
+    if (IS_WINDOW) {
+        const [sw, sh] = profile.screen;
+        replaceGetter(Screen.prototype, 'width', () => sw);
+        replaceGetter(Screen.prototype, 'height', () => sh);
+        replaceGetter(Screen.prototype, 'availWidth', () => sw);
+        replaceGetter(Screen.prototype, 'availHeight', () => sh - profile.taskbar);
+        replaceGetter(Screen.prototype, 'colorDepth', () => 24);
+        replaceGetter(Screen.prototype, 'pixelDepth', () => 24);
 
-    // matchMedia would otherwise reveal the real screen through the device-*
-    // features. Each such feature is evaluated against the spoofed size and
-    // replaced by an always-true / always-false expression; MediaQueryList.media
-    // still reports the page's original text. (Stylesheet @media rules cannot be
-    // reached from JS; device-* features are deprecated and rare there.)
-    const ALWAYS = '(min-width: 0px)', NEVER = '(min-resolution: 1000000dppx)';
-    const toPx = (v) => {
-        const m = /^\s*(-?[\d.]+)\s*(px|em|rem)?\s*$/i.exec(v);
-        return m ? parseFloat(m[1]) * (m[2] && m[2].toLowerCase() !== 'px' ? 16 : 1) : NaN;
-    };
-    const toRatio = (v) => {
-        const m = /^\s*([\d.]+)\s*(?:\/\s*([\d.]+))?\s*$/.exec(v);
-        return m ? parseFloat(m[1]) / (m[2] ? parseFloat(m[2]) : 1) : NaN;
-    };
-    const deviceValue = (f) => f === 'device-width' ? sw : f === 'device-height' ? sh : sw / sh;
-    const parseValue = (f, v) => f === 'device-aspect-ratio' ? toRatio(v) : toPx(v);
-    const compare = (a, op, b) => {
-        const eps = 1e-6;
-        switch (op) {
-            case '<': return a < b - eps;
-            case '<=': return a <= b + eps;
-            case '>': return a > b + eps;
-            case '>=': return a >= b - eps;
-            default: return Math.abs(a - b) <= eps;
-        }
-    };
-    const FLIP = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=' };
-    const DEVICE_FEATURE = /\(\s*(?:(min-|max-)?(device-width|device-height|device-aspect-ratio)\s*(?::\s*([^()]*?))?|(device-width|device-height|device-aspect-ratio)\s*(<=|>=|<|>|=)\s*([^()]*?)|([^()<>=]*?)\s*(<=|>=|<|>|=)\s*(device-width|device-height|device-aspect-ratio))\s*\)/gi;
-    const rewriteMedia = (query) => query.replace(DEVICE_FEATURE, (all, pre, f1, v1, f2, op2, v2, v3, op3, f3) => {
-        let feature, op, raw;
-        if (f1) {
-            feature = f1.toLowerCase();
-            if (v1 === undefined) return ALWAYS; // boolean context: screen size is non-zero
-            raw = v1; op = pre ? (pre.toLowerCase() === 'min-' ? '>=' : '<=') : '=';
-        } else if (f2) {
-            feature = f2.toLowerCase(); op = op2; raw = v2;
-        } else {
-            feature = f3.toLowerCase(); op = FLIP[op3]; raw = v3;
-        }
-        const target = parseValue(feature, raw);
-        if (Number.isNaN(target)) return all; // unit we cannot evaluate: leave native
-        return compare(deviceValue(feature), op, target) ? ALWAYS : NEVER;
-    });
+        // matchMedia would otherwise reveal the real screen through the device-*
+        // features. Each such feature is evaluated against the spoofed size and
+        // replaced by an always-true / always-false expression; MediaQueryList.media
+        // still reports the page's original text. (Stylesheet @media rules cannot be
+        // reached from JS; device-* features are deprecated and rare there.)
+        const ALWAYS = '(min-width: 0px)', NEVER = '(min-resolution: 1000000dppx)';
+        const toPx = (v) => {
+            const m = /^\s*(-?[\d.]+)\s*(px|em|rem)?\s*$/i.exec(v);
+            return m ? parseFloat(m[1]) * (m[2] && m[2].toLowerCase() !== 'px' ? 16 : 1) : NaN;
+        };
+        const toRatio = (v) => {
+            const m = /^\s*([\d.]+)\s*(?:\/\s*([\d.]+))?\s*$/.exec(v);
+            return m ? parseFloat(m[1]) / (m[2] ? parseFloat(m[2]) : 1) : NaN;
+        };
+        const deviceValue = (f) => f === 'device-width' ? sw : f === 'device-height' ? sh : sw / sh;
+        const parseValue = (f, v) => f === 'device-aspect-ratio' ? toRatio(v) : toPx(v);
+        const compare = (a, op, b) => {
+            const eps = 1e-6;
+            switch (op) {
+                case '<': return a < b - eps;
+                case '<=': return a <= b + eps;
+                case '>': return a > b + eps;
+                case '>=': return a >= b - eps;
+                default: return Math.abs(a - b) <= eps;
+            }
+        };
+        const FLIP = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=' };
+        const DEVICE_FEATURE = /\(\s*(?:(min-|max-)?(device-width|device-height|device-aspect-ratio)\s*(?::\s*([^()]*?))?|(device-width|device-height|device-aspect-ratio)\s*(<=|>=|<|>|=)\s*([^()]*?)|([^()<>=]*?)\s*(<=|>=|<|>|=)\s*(device-width|device-height|device-aspect-ratio))\s*\)/gi;
+        const rewriteMedia = (query) => query.replace(DEVICE_FEATURE, (all, pre, f1, v1, f2, op2, v2, v3, op3, f3) => {
+            let feature, op, raw;
+            if (f1) {
+                feature = f1.toLowerCase();
+                if (v1 === undefined) return ALWAYS; // boolean context: screen size is non-zero
+                raw = v1; op = pre ? (pre.toLowerCase() === 'min-' ? '>=' : '<=') : '=';
+            } else if (f2) {
+                feature = f2.toLowerCase(); op = op2; raw = v2;
+            } else {
+                feature = f3.toLowerCase(); op = FLIP[op3]; raw = v3;
+            }
+            const target = parseValue(feature, raw);
+            if (Number.isNaN(target)) return all; // unit we cannot evaluate: leave native
+            return compare(deviceValue(feature), op, target) ? ALWAYS : NEVER;
+        });
 
-    const originalMedia = new WeakMap();
-    replaceMethod(window, 'matchMedia', function (orig, args) {
-        if (args.length === 0) return Reflect.apply(orig, this, args); // native TypeError
-        const query = String(args[0]);
-        const rewritten = rewriteMedia(query);
-        const mql = Reflect.apply(orig, this, [rewritten, ...args.slice(1)]);
-        // Store the browser's own serialization of the original query.
-        if (rewritten !== query) originalMedia.set(mql, Reflect.apply(orig, this, [query]).media);
-        return mql;
-    });
-    replaceGetter(MediaQueryList.prototype, 'media', function (v) {
-        const q = originalMedia.get(this);
-        return q === undefined ? v : q;
-    });
+        const originalMedia = new WeakMap();
+        replaceMethod(window, 'matchMedia', function (orig, args) {
+            if (args.length === 0) return Reflect.apply(orig, this, args); // native TypeError
+            const query = String(args[0]);
+            const rewritten = rewriteMedia(query);
+            const mql = Reflect.apply(orig, this, [rewritten, ...args.slice(1)]);
+            // Store the browser's own serialization of the original query.
+            if (rewritten !== query) originalMedia.set(mql, Reflect.apply(orig, this, [query]).media);
+            return mql;
+        });
+        replaceGetter(MediaQueryList.prototype, 'media', function (v) {
+            const q = originalMedia.get(this);
+            return q === undefined ? v : q;
+        });
+    }
 
     // === CANVAS ==============================================================
     // Flips the low bit of one channel on ~1/32 of the visible pixels. The
@@ -230,8 +236,14 @@
         }
     };
 
-    const ctx2d = CanvasRenderingContext2D.prototype;
-    const origGetImageData = ctx2d.getImageData;
+    const ctx2d = IS_WINDOW ? CanvasRenderingContext2D.prototype : null;
+    // Native getImageData per context class: an OffscreenCanvas context rejects
+    // CanvasRenderingContext2D's method with "Illegal invocation".
+    const nativeGetImageData = new Map();
+    for (const C of [IS_WINDOW && CanvasRenderingContext2D,
+        typeof OffscreenCanvasRenderingContext2D !== 'undefined' && OffscreenCanvasRenderingContext2D]) {
+        if (C) nativeGetImageData.set(C.prototype, C.prototype.getImageData);
+    }
     const imageDataHook = function (orig, args) {
         const img = Reflect.apply(orig, this, args);
         const w = img.width;
@@ -240,13 +252,9 @@
         }
         return img;
     };
-    replaceMethod(ctx2d, 'getImageData', imageDataHook);
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
-        replaceMethod(OffscreenCanvasRenderingContext2D.prototype, 'getImageData', imageDataHook);
-    }
+    for (const proto of nativeGetImageData.keys()) replaceMethod(proto, 'getImageData', imageDataHook);
 
     // toDataURL / toBlob export a noised copy so they agree with getImageData.
-    const createElement = Document.prototype.createElement;
     const noisedCopy = (source, makeCanvas) => {
         const w = source.width, h = source.height;
         if (!w || !h || w * h > MAX_NOISE_PIXELS) return null;
@@ -254,7 +262,7 @@
             const copy = makeCanvas(w, h);
             const ctx = copy.getContext('2d');
             ctx.drawImage(source, 0, 0);
-            const img = Reflect.apply(origGetImageData, ctx, [0, 0, w, h]);
+            const img = Reflect.apply(nativeGetImageData.get(Object.getPrototypeOf(ctx)), ctx, [0, 0, w, h]);
             noiseRGBA(img.data, 0, 0, w);
             ctx.putImageData(img, 0, 0);
             return copy;
@@ -262,15 +270,18 @@
             return null; // tainted canvas etc.: let the native call raise the real error
         }
     };
-    const domCanvas = (w, h) => {
-        const c = Reflect.apply(createElement, document, ['canvas']);
-        c.width = w; c.height = h;
-        return c;
-    };
-    for (const key of ['toDataURL', 'toBlob']) {
-        replaceMethod(HTMLCanvasElement.prototype, key, function (orig, args) {
-            return Reflect.apply(orig, noisedCopy(this, domCanvas) || this, args);
-        });
+    if (IS_WINDOW) {
+        const createElement = Document.prototype.createElement;
+        const domCanvas = (w, h) => {
+            const c = Reflect.apply(createElement, document, ['canvas']);
+            c.width = w; c.height = h;
+            return c;
+        };
+        for (const key of ['toDataURL', 'toBlob']) {
+            replaceMethod(HTMLCanvasElement.prototype, key, function (orig, args) {
+                return Reflect.apply(orig, noisedCopy(this, domCanvas) || this, args);
+            });
+        }
     }
     if (typeof OffscreenCanvas !== 'undefined') {
         replaceMethod(OffscreenCanvas.prototype, 'convertToBlob', function (orig, args) {
@@ -280,7 +291,7 @@
 
     // measureText: keep the native TextMetrics object, offset its getters.
     // The Rust launcher passes --fingerprinting-canvas-measuretext-noise instead.
-    if (!__TORE_NATIVE__) {
+    if (!__TORE_NATIVE__ && IS_WINDOW) {
         const metricJitter = new WeakMap();
         replaceMethod(ctx2d, 'measureText', function (orig, args) {
             const m = Reflect.apply(orig, this, args);

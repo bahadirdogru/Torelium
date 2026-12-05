@@ -6,6 +6,7 @@
 //    native messaging host "com.torelium.bridge".
 //  * Torelium.ps1 (Windows): legacy mode. HTTP bridge on 127.0.0.1:9060, PAC
 //    proxy and CDP timezone override.
+// In both modes spoof.js is also injected into workers over CDP (see below).
 
 importScripts('probe.js');
 
@@ -49,7 +50,7 @@ const state = {
 // ===== LEGACY MODE (Torelium.ps1) =====
 let legacyToken = null;
 
-async function initLegacy(cfg) {
+async function initLegacy() {
     // The PS1 bridge lives on loopback, so loopback must bypass Tor here.
     chrome.proxy.settings.set({
         scope: 'regular',
@@ -66,28 +67,85 @@ async function initLegacy(cfg) {
     try {
         legacyToken = (await (await fetch(chrome.runtime.getURL('bridge_config.json'))).json()).token || null;
     } catch (e) { /* bridge features just report "down" */ }
-
-    // CDP timezone/locale override, attached once per tab on navigation.
-    const attached = new Set();
-    const attach = (tabId, url) => {
-        if (attached.has(tabId) || !url || SKIP_URL.test(url)) return;
-        attached.add(tabId);
-        const target = { tabId };
-        chrome.debugger.attach(target, '1.3', () => {
-            if (chrome.runtime.lastError) { attached.delete(tabId); return; }
-            chrome.debugger.sendCommand(target, 'Emulation.setTimezoneOverride', { timezoneId: cfg.timezone });
-            chrome.debugger.sendCommand(target, 'Emulation.setLocaleOverride', { locale: cfg.locale });
-        });
-    };
-    chrome.debugger.onDetach.addListener((src) => attached.delete(src.tabId));
-    chrome.tabs.onRemoved.addListener((tabId) => attached.delete(tabId));
-    chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-        if (info.status === 'loading') attach(tabId, info.url || tab.url || tab.pendingUrl);
-    });
-    for (const tab of await chrome.tabs.query({})) attach(tab.id, tab.url || tab.pendingUrl);
 }
 
-configReady.then((cfg) => { if (!cfg.native) initLegacy(cfg); });
+configReady.then((cfg) => { if (!cfg.native) initLegacy(); });
+
+// ===== WORKER INJECTION (CDP auto-attach) =====
+// Content scripts never run in workers, so a Worker would report the real GPU
+// (OffscreenCanvas WebGL) and, in PS1 mode, the real CPU/memory. Each tab gets
+// a debugger session with Target.setAutoAttach + waitForDebuggerOnStart: every
+// new worker is paused before its first line, receives the same spoof.js (same
+// seed), then resumes. Unlike wrapping the Worker constructor in a blob, this
+// keeps self.location, relative URLs, module workers and CSP untouched. Only
+// the Target domain is used on the page itself (no Runtime.enable), and the
+// launchers pass --silent-debugger-extension-api to hide the infobar.
+const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+const WORKER_TYPES = new Set(['worker', 'shared_worker', 'service_worker']);
+const attachedTabs = new Set();
+let workerSource = null;
+
+const cdp = (target, method, params = {}) => chrome.debugger.sendCommand(target, method, params);
+
+async function getWorkerSource() {
+    if (!workerSource) {
+        const { spoofFile } = await chrome.storage.session.get('spoofFile');
+        workerSource = await (await fetch(chrome.runtime.getURL(spoofFile || 'spoof.js'))).text();
+    }
+    return workerSource;
+}
+
+async function applyLegacyEmulation(target) {
+    const cfg = await configReady;
+    if (cfg.native) return;
+    await cdp(target, 'Emulation.setTimezoneOverride', { timezoneId: cfg.timezone });
+    await cdp(target, 'Emulation.setLocaleOverride', { locale: cfg.locale });
+}
+
+async function attachTab(tabId, url) {
+    if (attachedTabs.has(tabId) || !url || SKIP_URL.test(url)) return;
+    attachedTabs.add(tabId);
+    const target = { tabId };
+    try {
+        await chrome.debugger.attach(target, '1.3');
+    } catch (e) {
+        // After a service worker restart our own session is still attached.
+        if (!/already attached/i.test(String(e && e.message))) { attachedTabs.delete(tabId); return; }
+    }
+    try {
+        await cdp(target, 'Target.setAutoAttach', AUTO_ATTACH);
+        await applyLegacyEmulation(target);
+    } catch (e) { /* tab closed or navigated to a restricted page */ }
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+    if (method !== 'Target.attachedToTarget') return;
+    const child = { tabId: source.tabId, sessionId: params.sessionId };
+    (async () => {
+        try {
+            const type = params.targetInfo.type;
+            if (WORKER_TYPES.has(type)) {
+                await cdp(child, 'Runtime.evaluate', { expression: await getWorkerSource(), silent: true });
+                // Workers can spawn nested workers of their own.
+                await cdp(child, 'Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
+            } else if (type === 'iframe') {
+                // Out-of-process iframes have their own workers and emulation state.
+                await cdp(child, 'Target.setAutoAttach', AUTO_ATTACH);
+                await applyLegacyEmulation(child);
+            }
+        } catch (e) { /* target went away */ }
+        finally {
+            // Never leave a target paused, whatever happened above.
+            if (params.waitingForDebugger) cdp(child, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+        }
+    })();
+});
+chrome.debugger.onDetach.addListener((src) => attachedTabs.delete(src.tabId));
+chrome.tabs.onRemoved.addListener((tabId) => attachedTabs.delete(tabId));
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (info.status === 'loading') attachTab(tabId, info.url || tab.url || tab.pendingUrl);
+});
+chrome.tabs.query({}).then((tabs) => { for (const t of tabs) attachTab(t.id, t.url || t.pendingUrl); });
 
 // ===== TOR BRIDGE =====
 async function bridge(cmd, params = {}) {
@@ -146,8 +204,11 @@ async function newHardwareIdentity() {
     if (!res || !res.success) return { success: false, message: '❌ ' + (res && res.message || 'Kimlik değiştirilemedi.') };
 
     await chrome.scripting.unregisterContentScripts({ ids: [OVERRIDE_ID] }).catch(() => {});
+    const file = res.file || 'spoof.js';
+    await chrome.storage.session.set({ spoofFile: file });
+    workerSource = null;
     await chrome.scripting.registerContentScripts([{
-        id: OVERRIDE_ID, js: [res.file || 'spoof.js'], matches: ['<all_urls>'], runAt: 'document_start',
+        id: OVERRIDE_ID, js: [file], matches: ['<all_urls>'], runAt: 'document_start',
         world: 'MAIN', allFrames: true, matchOriginAsFallback: true, persistAcrossSessions: false
     }]);
 
