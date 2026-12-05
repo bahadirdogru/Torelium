@@ -1,458 +1,346 @@
 (() => {
-    const isWorker = typeof importScripts !== 'undefined';
-    const isIframe = !isWorker && window.self !== window.top;
+    'use strict';
 
-    // === TOSTRING() SPOOFING (Zero-Trace Native Binding) ===
-    const originalToString = Function.prototype.toString;
-    const spoofedFunctions = new WeakMap();
-    let inToString = false;
-
-    function toString() {
-        if (inToString) return originalToString.call(this);
-        inToString = true;
-        try {
-            if (typeof this === 'function' && spoofedFunctions.has(this)) return spoofedFunctions.get(this);
-            return originalToString.apply(this, arguments);
-        } finally {
-            inToString = false;
-        }
-    }
-    Object.defineProperty(toString, "name", { value: "toString" });
-    Object.defineProperty(toString, "length", { value: 0 });
-    Object.setPrototypeOf(toString, Function.prototype);
-    spoofedFunctions.set(toString, 'function toString() { [native code] }');
-    Function.prototype.toString = toString;
-
-    const originalObjectToString = Object.prototype.toString;
-    const objectToStringProxy = function toString() {
-        if (typeof this === 'function' && spoofedFunctions.has(this)) return '[object Function]';
-        return originalObjectToString.call(this);
-    };
-    Object.defineProperty(objectToStringProxy, "name", { value: "toString" });
-    Object.defineProperty(objectToStringProxy, "length", { value: 0 });
-    spoofedFunctions.set(objectToStringProxy, 'function toString() { [native code] }');
-    Object.prototype.toString = objectToStringProxy;
-
-    const hookFunction = (obj, methodName, newFunc, fakeName, isGetter = false) => {
-        try {
-            if (!obj) return;
-            const originalAttr = Object.getOwnPropertyDescriptor(obj, methodName);
-            const original = isGetter ? (originalAttr ? originalAttr.get : undefined) : obj[methodName];
-
-            if (original) {
-                Object.setPrototypeOf(newFunc, Object.getPrototypeOf(original));
-                Object.defineProperty(newFunc, "name", { value: fakeName || (original.name && original.name !== 'get ' + methodName ? original.name : methodName) });
-                Object.defineProperty(newFunc, "length", { value: original.length || 0 });
-                spoofedFunctions.set(newFunc, `function ${fakeName || (original.name && original.name !== 'get ' + methodName ? original.name : methodName)}() { [native code] }`);
-                if (original) spoofedFunctions.set(original, `function ${fakeName || (original.name && original.name !== 'get ' + methodName ? original.name : methodName)}() { [native code] }`);
-            }
-
-            const descriptor = {
-                configurable: true,
-                enumerable: true,
-                ...(isGetter ? { get: newFunc } : { value: newFunc, writable: true })
-            };
-            Object.defineProperty(obj, methodName, descriptor);
-        } catch (e) {}
-    };
-
-    // === 1. DETERMINISTIC SEED (Injected by Torelium Launcher synchronously) ===
+    // === LAUNCHER-INJECTED CONSTANTS =========================================
+    // Rewritten on disk before the extension loads:
+    //   __TORE_SEED__   hardware identity seed  (torelium, Torelium.ps1, "new identity")
+    //   __TORE_LOC__    index into LOCATIONS     (torelium)
+    //   __TORE_NATIVE__ true when the launcher already set timezone/locale natively
+    //                   (TZ env + accept_languages pref). Torelium.ps1 leaves it false,
+    //                   which keeps the JS timezone fallback for Windows.
+    //   __TORE_GEN__    bumped together with the seed on every "new identity"
+    //   __TORE_KEY__    per-session secret for the layer handshake below
     const __TORE_SEED__ = 123456789;
+    const __TORE_LOC__ = 0;
+    const __TORE_NATIVE__ = false;
+    const __TORE_GEN__ = 0;
+    const __TORE_KEY__ = 'unset';
 
-    const getSeed = () => {
-        if (isWorker) {
-            const params = new URLSearchParams(self.location.search);
-            const s = params.get('__t_seed');
-            if (s) return parseInt(s, 10) >>> 0;
-        }
-        return __TORE_SEED__;
-    };
-
-    const seed = getSeed();
-    console.log(`%c[TORELIUM] %cYeni Kimlik Aktif: %c${seed}`, "color: #00ff00; font-weight: bold", "color: #ffffff", "color: #00ffff; font-bold");
-
-    function mulberry32(a) {
-        return function() {
-            var t = a += 0x6D2B79F5;
-            t = Math.imul(t ^ t >>> 15, t | 1);
-            t ^= t + Math.imul(t ^ t >>> 7, t | 61);
-            return ((t ^ t >>> 14) >>> 0) / 4294967296;
-        }
-    }
-    const rand = mulberry32(seed);
-
-    // === 2. DYNAMIC IDENTITY GENERATOR ===
-    const OS_POOLS = [
-        { 
-            os: 'Windows', platform: 'Win32', 
-            uaBase: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{VER} Safari/537.36',
-            fonts: ['Segoe UI', 'Segoe UI Emoji', 'Arial', 'Consolas', 'Verdana']
-        },
-        { 
-            os: 'Apple', platform: 'MacIntel', 
-            uaBase: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{VER} Safari/537.36',
-            fonts: ['Helvetica Neue', 'Helvetica', 'Arial', 'SF Pro Text', 'Geneva']
-        },
-        { 
-            os: 'Linux', platform: 'Linux x86_64', 
-            uaBase: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{VER} Safari/537.36',
-            fonts: ['Ubuntu', 'DejaVu Sans', 'Liberation Sans', 'Noto Sans']
-        }
+    // Order must match REGIONS in src/identity.rs.
+    const LOCATIONS = [
+        ['en-US', 'America/New_York'], ['en-GB', 'Europe/London'], ['de-DE', 'Europe/Berlin'],
+        ['fr-FR', 'Europe/Paris'], ['ja-JP', 'Asia/Tokyo'], ['es-ES', 'Europe/Madrid'],
+        ['it-IT', 'Europe/Rome'], ['nl-NL', 'Europe/Amsterdam']
     ];
 
-    const GPU_POOLS = {
-        'Windows': [
-            'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0)'
+    // === LAYER HANDSHAKE =====================================================
+    // A new identity registers the rewritten file as a dynamic content script,
+    // so two copies of this file can run in one page, in either order. Each
+    // installed copy answers Function.prototype.toString.call(fn, KEY) with its
+    // generation; a copy that is not newer than what is installed bows out.
+    // Hooks stack, so the last copy installed decides what pages see.
+    const installedGen = (() => {
+        try { return Function.prototype.toString.call(Object, __TORE_KEY__); } catch (e) { return undefined; }
+    })();
+    if (typeof installedGen === 'number' && installedGen >= __TORE_GEN__) return;
+
+    const seed = __TORE_SEED__ >>> 0;
+
+    // === PRNG / HASHING ======================================================
+    const mulberry32 = (a) => () => {
+        let t = (a += 0x6D2B79F5);
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const rand = mulberry32(seed);
+    const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+    // Stateless 32-bit mix: cheap enough to call once per pixel.
+    const mix = (a, b) => {
+        let h = Math.imul((a ^ b) >>> 0, 0x9E3779B1);
+        h ^= h >>> 15; h = Math.imul(h, 0x85EBCA77);
+        h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE3D);
+        return (h ^ (h >>> 16)) >>> 0;
+    };
+    const strHash = (s) => {
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+        return h >>> 0;
+    };
+
+    // === NATIVE-LOOKING HOOKS ================================================
+    // Replacements are created as method shorthands / accessors, so like real
+    // WebIDL functions they have the right name, no `prototype` and cannot be
+    // called with `new`. Function.prototype.toString reports them as native.
+    const nativeSource = new WeakMap();
+    const fnToString = Function.prototype.toString;
+    const toStringImpl = {
+        toString() {
+            if (arguments.length === 1 && arguments[0] === __TORE_KEY__) return __TORE_GEN__;
+            const src = typeof this === 'function' ? nativeSource.get(this) : undefined;
+            return src !== undefined ? src : Reflect.apply(fnToString, this, arguments);
+        }
+    }.toString;
+    nativeSource.set(toStringImpl, 'function toString() { [native code] }');
+    Object.defineProperty(Function.prototype, 'toString', {
+        ...Object.getOwnPropertyDescriptor(Function.prototype, 'toString'),
+        value: toStringImpl
+    });
+
+    const replaceMethod = (proto, key, impl) => {
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, key);
+        if (!desc || typeof desc.value !== 'function') return;
+        const orig = desc.value;
+        const fn = { [key](...args) { return impl.call(this, orig, args); } }[key];
+        Object.defineProperty(fn, 'length', { value: orig.length });
+        nativeSource.set(fn, `function ${key}() { [native code] }`);
+        Object.defineProperty(proto, key, { ...desc, value: fn });
+    };
+
+    // The original getter always runs first, so reading the property off the
+    // prototype itself still throws "Illegal invocation" exactly like native.
+    const replaceGetter = (proto, key, value) => {
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, key);
+        if (!desc || typeof desc.get !== 'function') return;
+        const origGet = desc.get;
+        const get = Object.getOwnPropertyDescriptor({
+            get [key]() { return value.call(this, Reflect.apply(origGet, this, [])); }
+        }, key).get;
+        nativeSource.set(get, `function get ${key}() { [native code] }`);
+        Object.defineProperty(proto, key, { ...desc, get });
+    };
+
+    // === HARDWARE PROFILE ====================================================
+    // UA, platform, client hints and languages are left native: spoofing them
+    // from JS can never match the TLS/HTTP2/font stack underneath. Only values
+    // that vary between machines of the same OS are randomised.
+    const realPlatform = Reflect.apply(
+        Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get, navigator, []);
+    const os = /^Mac/.test(realPlatform) ? 'mac' : /^Win/.test(realPlatform) ? 'win' : 'linux';
+
+    const GPUS = {
+        win: [
+            ['NVIDIA', 'NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11'],
+            ['NVIDIA', 'NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11'],
+            ['Intel', 'Intel(R) UHD Graphics 630 (0x00003E92) Direct3D11 vs_5_0 ps_5_0, D3D11'],
+            ['AMD', 'AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11']
         ],
-        'Apple': [
-            'ANGLE (Apple, Apple M1 Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (Apple, Apple M2 Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (Intel, Intel(R) Iris(R) Plus Graphics Direct3D11 vs_5_0 ps_5_0)'
+        mac: [
+            ['Apple', 'ANGLE Metal Renderer: Apple M1, Unspecified Version'],
+            ['Apple', 'ANGLE Metal Renderer: Apple M2, Unspecified Version'],
+            ['Apple', 'ANGLE Metal Renderer: Apple M3, Unspecified Version']
         ],
-        'Linux': [
-            'ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0)',
-            'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0)'
+        linux: [
+            ['NVIDIA Corporation', 'NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.5.0'],
+            ['NVIDIA Corporation', 'NVIDIA GeForce GTX 1650/PCIe/SSE2, OpenGL 4.5.0'],
+            ['Intel', 'Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6'],
+            ['AMD', 'AMD Radeon RX 6600 (radeonsi, navi23, LLVM 17.0.6, DRM 3.57, 6.8.0), OpenGL 4.6']
         ]
     };
-
-    const CHROME_VERSIONS = ['122.0.0.0', '124.0.0.0', '125.0.0.0'];
-    const CORE_COUNTS = [4, 6, 8, 12, 16];
-    const MEMORY_SIZES = [8, 16, 32];
-    const RESOLUTIONS = [ [1366, 768], [1920, 1080], [2560, 1440] ];
-
-    const osIdx = seed % OS_POOLS.length;
-    const baseProfile = OS_POOLS[osIdx];
-    const gpuPool = GPU_POOLS[baseProfile.os];
-    const gpu = gpuPool[seed % gpuPool.length];
-    const ver = CHROME_VERSIONS[seed % CHROME_VERSIONS.length];
-    const res = RESOLUTIONS[seed % RESOLUTIONS.length];
-
+    const [gpuVendor, gpuModel] = pick(GPUS[os]);
     const profile = {
-        name: `${baseProfile.os} / ${gpu.split(',')[1]?.trim().split(' ')[0] || 'Generic'} / Chrome ${ver.split('.')[0]}`,
-        os: baseProfile.os,
-        ua: baseProfile.uaBase.replace('{VER}', ver),
-        platform: baseProfile.platform,
-        gpu: gpu,
-        vendor: `Google Inc. (${gpu.includes('NVIDIA') ? 'NVIDIA' : gpu.includes('Intel') ? 'Intel' : gpu.includes('Apple') ? 'Apple' : 'AMD'})`,
-        cores: CORE_COUNTS[seed % CORE_COUNTS.length],
-        mem: MEMORY_SIZES[seed % MEMORY_SIZES.length],
-        res: res,
-        fonts: baseProfile.fonts
+        cores: pick(os === 'mac' ? [8, 10, 12] : [4, 6, 8, 12, 16]),
+        // Must be a power of two, as Chromium rounds the real value that way.
+        memory: pick([8, 8, 16, 32]),
+        screen: pick([[1920, 1080], [1536, 864], [2560, 1440], [1366, 768]]),
+        taskbar: os === 'mac' ? 25 : pick([40, 48]),
+        glVendor: `Google Inc. (${gpuVendor})`,
+        glRenderer: `ANGLE (${gpuVendor}, ${gpuModel})`
     };
 
-    const LOCATIONS = [
-        { locale: 'en-US', zone: 'America/New_York', lang: ['en-US', 'en'] },
-        { locale: 'en-GB', zone: 'Europe/London', lang: ['en-GB', 'en'] },
-        { locale: 'de-DE', zone: 'Europe/Berlin', lang: ['de-DE', 'de', 'en'] },
-        { locale: 'fr-FR', zone: 'Europe/Paris', lang: ['fr-FR', 'fr', 'en'] },
-        { locale: 'ja-JP', zone: 'Asia/Tokyo', lang: ['ja-JP', 'ja', 'en'] },
-        { locale: 'es-ES', zone: 'Europe/Madrid', lang: ['es-ES', 'es', 'en'] },
-        { locale: 'it-IT', zone: 'Europe/Rome', lang: ['it-IT', 'it', 'en'] }
-    ];
-    const loc = LOCATIONS[seed % LOCATIONS.length];
-
-
-    if (!isWorker && !isIframe) {
-        console.log(`%c[Torelium Core] %cKimlik: %c${profile.name} (%c${seed}%c)`, 
-            "color: #00ff00; font-weight: bold", "color: #ffffff", "color: #00ffff; font-weight: bold", "color: #ffaa00", "color: #ffffff");
+    // === NAVIGATOR / SCREEN ==================================================
+    // Content scripts never run inside workers, so these two would disagree with
+    // what a Worker reports. Current Helium already noises hardwareConcurrency
+    // natively (consistently in workers too), so the Rust launcher leaves both
+    // alone; the PS1 launcher pins an older Helium and keeps the JS values.
+    if (!__TORE_NATIVE__) {
+        replaceGetter(Navigator.prototype, 'hardwareConcurrency', () => profile.cores);
+        replaceGetter(Navigator.prototype, 'deviceMemory', () => profile.memory);
     }
 
-    // Stable Noise Engine
-    const getNoise = (x, y, seedOffset = 0) => {
-        const hash = mulberry32(seed + x + (y * 1000) + seedOffset)();
-        return (hash - 0.5) * 0.000000001; // Tiny stable offset
+    const [sw, sh] = profile.screen;
+    replaceGetter(Screen.prototype, 'width', () => sw);
+    replaceGetter(Screen.prototype, 'height', () => sh);
+    replaceGetter(Screen.prototype, 'availWidth', () => sw);
+    replaceGetter(Screen.prototype, 'availHeight', () => sh - profile.taskbar);
+    replaceGetter(Screen.prototype, 'colorDepth', () => 24);
+    replaceGetter(Screen.prototype, 'pixelDepth', () => 24);
+
+    // === CANVAS ==============================================================
+    // Flips the low bit of one channel on ~1/32 of the visible pixels. The
+    // choice depends only on seed and absolute pixel position, so repeated or
+    // overlapping reads of the same canvas agree, and blank canvases stay blank.
+    const MAX_NOISE_PIXELS = 4096 * 1024;
+    const noiseRGBA = (data, x0, y0, width) => {
+        for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+            if (data[i + 3] === 0) continue;
+            const x = x0 + (p % width), y = y0 + ((p / width) | 0);
+            const h = mix(seed, Math.imul(y, 65599) + x);
+            if ((h & 31) === 0) data[i + ((h >>> 5) % 3)] ^= 1;
+        }
     };
 
-
-    // === 3. CORE SPOOFS (Navigator, Screen, Performance) ===
-    if (!isWorker) {
-        const navProto = Navigator.prototype;
-        hookFunction(navProto, 'webdriver', () => false, 'get webdriver', true);
-
-        // NavigatorUAData (Client Hints)
-        if (window.NavigatorUAData) {
-            const uaData = {
-                brands: [
-                    { brand: 'Google Chrome', version: ver.split('.')[0] },
-                    { brand: 'Chromium', version: ver.split('.')[0] },
-                    { brand: 'Not(A:Brand', version: '8' }
-                ],
-                mobile: false,
-                platform: profile.os
-            };
-            hookFunction(navProto, 'userAgentData', () => uaData, 'get userAgentData', true);
+    const ctx2d = CanvasRenderingContext2D.prototype;
+    const origGetImageData = ctx2d.getImageData;
+    const imageDataHook = function (orig, args) {
+        const img = Reflect.apply(orig, this, args);
+        const w = img.width;
+        if (w * img.height <= MAX_NOISE_PIXELS) {
+            noiseRGBA(img.data, Math.trunc(args[0]) || 0, Math.trunc(args[1]) || 0, w);
         }
-
-        const spoofs = { 
-            userAgent: profile.ua, 
-            languages: loc.lang, 
-            language: loc.lang[0], 
-            hardwareConcurrency: profile.cores, 
-            deviceMemory: profile.mem, 
-            platform: profile.platform,
-            maxTouchPoints: profile.os === 'Apple' ? 5 : 0,
-            pdfViewerEnabled: true,
-            vendor: 'Google Inc.'
-        };
-        for (let [k, v] of Object.entries(spoofs)) hookFunction(navProto, k, () => v, `get ${k}`, true);
-
-        // MediaDevices & Permissions
-        if (navigator.mediaDevices) {
-            hookFunction(navigator.mediaDevices, 'enumerateDevices', async () => {
-                const devs = [
-                    { deviceId: "", kind: "audioinput", label: "", groupId: "g1" },
-                    { deviceId: "", kind: "videoinput", label: "", groupId: "g2" },
-                    { deviceId: "", kind: "audiooutput", label: "", groupId: "g3" }
-                ];
-                return devs.map(d => Object.setPrototypeOf(d, MediaDeviceInfo.prototype));
-            }, 'enumerateDevices');
-        }
-
-        if (window.Permissions) {
-            const oQuery = Permissions.prototype.query;
-            hookFunction(Permissions.prototype, 'query', async function(q) {
-                const res = await oQuery.call(this, q);
-                if (['notifications', 'push', 'geolocation'].includes(q.name)) {
-                    return new Proxy(res, { get: (t, p) => p === 'state' ? 'prompt' : t[p] });
-                }
-                return res;
-            }, 'query');
-        }
-
-        const scrProto = Screen.prototype;
-        const [sw, sh] = profile.res;
-        hookFunction(scrProto, 'width', () => sw, 'get width', true);
-        hookFunction(scrProto, 'height', () => sh, 'get height', true);
-        hookFunction(scrProto, 'availWidth', () => sw, 'get availWidth', true);
-        hookFunction(scrProto, 'availHeight', () => sh - (seed % 2 ? 40 : 0), 'get availHeight', true);
-        hookFunction(scrProto, 'colorDepth', () => 24, 'get colorDepth', true);
-        hookFunction(scrProto, 'pixelDepth', () => 24, 'get pixelDepth', true);
-    } else {
-        hookFunction(self.Navigator.prototype, 'hardwareConcurrency', () => profile.cores, 'get hardwareConcurrency', true);
-        hookFunction(self.Navigator.prototype, 'deviceMemory', () => profile.mem, 'get deviceMemory', true);
-        hookFunction(self.Navigator.prototype, 'languages', () => loc.lang, 'get languages', true);
-        hookFunction(self.Navigator.prototype, 'platform', () => profile.platform, 'get platform', true);
-        hookFunction(self.Navigator.prototype, 'userAgent', () => profile.ua, 'get userAgent', true);
+        return img;
+    };
+    replaceMethod(ctx2d, 'getImageData', imageDataHook);
+    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+        replaceMethod(OffscreenCanvasRenderingContext2D.prototype, 'getImageData', imageDataHook);
     }
 
-    const originalNow = Performance.prototype.now;
-    hookFunction(Performance.prototype, 'now', function() { return originalNow.apply(this, arguments) + 0.0001; }, 'now');
-
-    // === 4. GRAPHICS (Canvas, OffscreenCanvas, WebGL) ===
-    const applyCanvasNoise = (canvas, res) => {
-        if (!res || !res.data) return;
-        // Use a stable noise based on pixel coordinates and seed
-        for (let i = 0; i < res.data.length; i += 4) {
-            const x = (i / 4) % (canvas.width || 1);
-            const y = Math.floor((i / 4) / (canvas.width || 1));
-            // Add tiny deterministic noise to RGB channels
-            res.data[i]     = Math.max(0, Math.min(255, res.data[i]     + (getNoise(x, y, 0) > 0 ? 1 : 0)));
-            res.data[i + 1] = Math.max(0, Math.min(255, res.data[i + 1] + (getNoise(x, y, 1) > 0 ? 1 : 0)));
-            res.data[i + 2] = Math.max(0, Math.min(255, res.data[i + 2] + (getNoise(x, y, 2) > 0 ? 1 : 0)));
+    // toDataURL / toBlob export a noised copy so they agree with getImageData.
+    const createElement = Document.prototype.createElement;
+    const noisedCopy = (source, makeCanvas) => {
+        const w = source.width, h = source.height;
+        if (!w || !h || w * h > MAX_NOISE_PIXELS) return null;
+        try {
+            const copy = makeCanvas(w, h);
+            const ctx = copy.getContext('2d');
+            ctx.drawImage(source, 0, 0);
+            const img = Reflect.apply(origGetImageData, ctx, [0, 0, w, h]);
+            noiseRGBA(img.data, 0, 0, w);
+            ctx.putImageData(img, 0, 0);
+            return copy;
+        } catch (e) {
+            return null; // tainted canvas etc.: let the native call raise the real error
         }
     };
-
-    const canvasProtos = [{ p: CanvasRenderingContext2D.prototype, n: 'CanvasRenderingContext2D' }];
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') canvasProtos.push({ p: OffscreenCanvasRenderingContext2D.prototype, n: 'OffscreenCanvasRenderingContext2D' });
-    
-    for (let item of canvasProtos) {
-        const proto = item.p;
-        const oGID = proto.getImageData;
-        hookFunction(proto, 'getImageData', function() { 
-            const res = oGID.apply(this, arguments); 
-            applyCanvasNoise(this.canvas, res); 
-            return res; 
-        }, 'getImageData');
-        
-        const oMT = proto.measureText;
-        hookFunction(proto, 'measureText', function(text) { 
-            const m = oMT.apply(this, arguments); 
-            // Stable jitter based on text content and seed
-            const textHash = Array.from(text).reduce((s, c) => Math.imul(31, s) + c.charCodeAt(0) | 0, 0);
-            const jitter = (mulberry32(seed + textHash)() - 0.5) * 0.00001;
-            const patched = {};
-            for (let k in m) patched[k] = typeof m[k] === 'number' ? m[k] + jitter : m[k];
-            return Object.setPrototypeOf(patched, TextMetrics.prototype);
-        }, 'measureText');
+    const domCanvas = (w, h) => {
+        const c = Reflect.apply(createElement, document, ['canvas']);
+        c.width = w; c.height = h;
+        return c;
+    };
+    for (const key of ['toDataURL', 'toBlob']) {
+        replaceMethod(HTMLCanvasElement.prototype, key, function (orig, args) {
+            return Reflect.apply(orig, noisedCopy(this, domCanvas) || this, args);
+        });
+    }
+    if (typeof OffscreenCanvas !== 'undefined') {
+        replaceMethod(OffscreenCanvas.prototype, 'convertToBlob', function (orig, args) {
+            return Reflect.apply(orig, noisedCopy(this, (w, h) => new OffscreenCanvas(w, h)) || this, args);
+        });
     }
 
-    const GL_PARAMS = { 
-        37445: profile.vendor, 
-        37446: profile.gpu, 
-        3379: 16384, 
-        3386: new Int32Array([32768, 32768]), 
-        34024: 16384, 
-        34076: 16384,
-        35652: profile.os === 'Windows' ? 30 : 20, // SHADING_LANGUAGE_VERSION variations
-        35724: profile.vendor
-    };
+    // measureText: keep the native TextMetrics object, offset its getters.
+    // The Rust launcher passes --fingerprinting-canvas-measuretext-noise instead.
+    if (!__TORE_NATIVE__) {
+        const metricJitter = new WeakMap();
+        replaceMethod(ctx2d, 'measureText', function (orig, args) {
+            const m = Reflect.apply(orig, this, args);
+            metricJitter.set(m, (mix(seed, strHash(String(args[0]))) / 4294967296 - 0.5) * 1e-5);
+            return m;
+        });
+        for (const key of Object.getOwnPropertyNames(TextMetrics.prototype)) {
+            const d = Object.getOwnPropertyDescriptor(TextMetrics.prototype, key);
+            if (!d.get || key === 'baselines') continue;
+            replaceGetter(TextMetrics.prototype, key, function (v) {
+                const j = metricJitter.get(this);
+                return typeof v === 'number' && j !== undefined ? v + j : v;
+            });
+        }
+    }
+
+    // === WEBGL ===============================================================
+    const UNMASKED_VENDOR = 0x9245, UNMASKED_RENDERER = 0x9246;
     const glProtos = [WebGLRenderingContext.prototype];
     if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
-    for (let proto of glProtos) {
-        const original = proto.getParameter;
-        hookFunction(proto, 'getParameter', function(p) { return GL_PARAMS.hasOwnProperty(p) ? GL_PARAMS[p] : original.call(this, p); }, 'getParameter');
-        
-        const originalRP = proto.readPixels;
-        hookFunction(proto, 'readPixels', function(x, y, w, h, format, type, pixels) {
-            originalRP.apply(this, arguments);
-            if (pixels && pixels instanceof Uint8Array) {
-                for (let i = 0; i < pixels.length; i += 4) {
-                    pixels[i] = Math.max(0, Math.min(255, pixels[i] + (getNoise(x + (i/4)%w, y + Math.floor((i/4)/w), 10) > 0 ? 1 : 0)));
-                }
+    for (const proto of glProtos) {
+        replaceMethod(proto, 'getParameter', function (orig, args) {
+            const v = Reflect.apply(orig, this, args);
+            if (v === null) return v; // keep native INVALID_ENUM semantics
+            if (args[0] === UNMASKED_VENDOR) return profile.glVendor;
+            if (args[0] === UNMASKED_RENDERER) return profile.glRenderer;
+            return v;
+        });
+        replaceMethod(proto, 'readPixels', function (orig, args) {
+            const r = Reflect.apply(orig, this, args);
+            const [x, y, w, h, format, type, pixels] = args;
+            if (pixels instanceof Uint8Array && format === 0x1908 /* RGBA */ &&
+                type === 0x1401 /* UNSIGNED_BYTE */ && w * h <= MAX_NOISE_PIXELS) {
+                noiseRGBA(pixels.subarray(0, w * h * 4), x | 0, y | 0, w);
             }
-        }, 'readPixels');
+            return r;
+        });
     }
 
-    // === 5. SVG & FONT MEASUREMENTS ===
-    if (typeof SVGElement !== 'undefined') {
-        const oGBB = SVGElement.prototype.getBBox;
-        hookFunction(SVGElement.prototype, 'getBBox', function() {
-            const b = oGBB.apply(this, arguments);
-            const text = this.textContent || '';
-            const textHash = Array.from(text).reduce((s, c) => Math.imul(31, s) + c.charCodeAt(0) | 0, 0);
-            const jitter = (mulberry32(seed + textHash + 101)() - 0.5) * 0.0001;
-            return { x: b.x + jitter, y: b.y + jitter, width: b.width + jitter, height: b.height + jitter };
-        }, 'getBBox');
-
-        const oGCTL = SVGTextContentElement.prototype.getComputedTextLength;
-        hookFunction(SVGTextContentElement.prototype, 'getComputedTextLength', function() {
-            const l = oGCTL.apply(this, arguments);
-            const text = this.textContent || '';
-            const textHash = Array.from(text).reduce((s, c) => Math.imul(31, s) + c.charCodeAt(0) | 0, 0);
-            const jitter = (mulberry32(seed + textHash + 102)() - 0.5) * 0.0001;
-            return l + jitter;
-        }, 'getComputedTextLength');
-    }
-
-    if (!isWorker) {
-        const oGCS = window.getComputedStyle;
-        window.getComputedStyle = function(el) {
-            const style = oGCS.apply(this, arguments);
-            if (el instanceof HTMLElement && (el.innerText.length < 10 || el.id.includes('font') || el.id.includes('emoji'))) {
-                return new Proxy(style, {
-                    get(target, prop) {
-                        const val = target[prop];
-                        if (typeof val === 'string' && (prop === 'width' || prop === 'height' || prop === 'inlineSize' || prop === 'blockSize')) {
-                            const num = parseFloat(val);
-                            if (!isNaN(num)) {
-                                const jitter = (mulberry32(seed + num + 103)() - 0.5) * 0.05;
-                                return (num + jitter).toFixed(3) + 'px';
-                            }
-                        }
-                        if (typeof val === 'function') return val.bind(target);
-                        return val;
-                    }
-                });
-            }
-            return style;
-        };
-        spoofedFunctions.set(window.getComputedStyle, 'function getComputedStyle() { [native code] }');
-    }
-
-    // === 6. AUDIO SEEDING ===
-    if (typeof AudioContext !== 'undefined' || typeof webkitAudioContext !== 'undefined') {
-        const AC = typeof AudioContext !== 'undefined' ? AudioContext : webkitAudioContext;
-        const oCA = AC.prototype.createAnalyser;
-        hookFunction(AC.prototype, 'createAnalyser', function() {
-            const a = oCA.call(this);
-            const oGFFD = a.getFloatFrequencyData;
-            hookFunction(a, 'getFloatFrequencyData', function(arr) { oGFFD.call(this, arr); if (arr.length > 10) for (let i = 0; i < arr.length; i += 2) arr[i] += 0.0000001 * ((seed % 5) - 2); }, 'getFloatFrequencyData');
-            return a;
-        }, 'createAnalyser');
-    }
-
-    // === 7. WORKER INTERCEPTION ===
-    if (!isWorker) {
-        const originalWorker = window.Worker;
-        const originalSharedWorker = window.SharedWorker;
-        const scriptUrl = document.documentElement.getAttribute('data-extension-url');
-
-        if (scriptUrl) {
-            const wrapWorker = (Orig) => {
-                return function(url, options) {
-                    const blobUrl = URL.createObjectURL(new Blob([`importScripts("${scriptUrl}?__t_seed=${seed}");`, `/* Original Code Start */\n`, `importScripts("${url}");`], { type: 'application/javascript' }));
-                    const w = new Orig(blobUrl, options);
-                    spoofedFunctions.set(w, `function ${Orig.name}() { [native code] }`);
-                    return w;
-                };
-            };
-
-            window.Worker = wrapWorker(originalWorker);
-            window.SharedWorker = wrapWorker(originalSharedWorker);
-            Object.setPrototypeOf(window.Worker, originalWorker);
-            Object.setPrototypeOf(window.SharedWorker, originalSharedWorker);
+    // === AUDIO ===============================================================
+    const noisedBuffers = new WeakSet();
+    const noiseFloats = (arr, salt) => {
+        for (let i = 0; i < arr.length; i += 31) {
+            arr[i] += ((mix(seed ^ salt, i) & 0xffff) / 65536 - 0.5) * 1e-7;
         }
-    }
-
-    // === 8. STEALTH (Stack cleaning and consistency) ===
-    const originalError = Error;
-    hookFunction(Error, 'prepareStackTrace', (err, stacks) => stacks.filter(s => !s.getFileName()?.includes('chrome-extension://')).join('\n'), 'prepareStackTrace');
-
-    // Intl Localization
-    const targetTZ = loc.zone; const targetLocale = loc.locale;
-    const wrapIntl = (Class, name) => {
-        const Orig = Intl[Class];
-        const NewClass = function(locale, options) {
-            const usedLocale = locale || targetLocale;
-            if (Class === 'DateTimeFormat') options = { ...options, timeZone: options?.timeZone || targetTZ };
-            return new Orig(usedLocale, options);
-        };
-        NewClass.prototype = Orig.prototype;
-        if (Orig.supportedLocalesOf) {
-            NewClass.supportedLocalesOf = (l, o) => Orig.supportedLocalesOf(l || targetLocale, o);
-        }
-        Intl[Class] = NewClass;
-        spoofedFunctions.set(Intl[Class], `function ${name}() { [native code] }`);
     };
-    ['DateTimeFormat', 'NumberFormat', 'RelativeTimeFormat', 'PluralRules', 'Collator'].forEach(c => wrapIntl(c, c));
-
-    hookFunction(Date.prototype, 'getTimezoneOffset', function getTimezoneOffset() {
-        try {
-            const date = this instanceof Date ? this : new Date();
-            const parts = new Intl.DateTimeFormat('en-US', {
-                timeZone: targetTZ,
-                year: 'numeric', month: 'numeric', day: 'numeric',
-                hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false
-            }).formatToParts(date);
-            const getP = (t) => parts.find(p => p.type === t).value;
-            const targetDate = new Date(getP('year'), getP('month')-1, getP('day'), getP('hour') === '24' ? '00' : getP('hour'), getP('minute'), getP('second'));
-            return Math.round((date.getTime() - targetDate.getTime()) / 60000);
-        } catch (e) { return 0; }
-    }, 'getTimezoneOffset');
-
-    // === 11. MEMORY ===
-    if (!isWorker && performance.memory) {
-        const memoryLimit = profile.mem * 1024 * 1024 * 1024 / 2;
-        const memoryUsed = memoryLimit * (0.1 + rand() * 0.2);
-        const memObj = {
-            jsHeapSizeLimit: memoryLimit,
-            totalJSHeapSize: memoryUsed,
-            usedJSHeapSize: memoryUsed * 0.8
-        };
-        hookFunction(Performance.prototype, 'memory', () => Object.setPrototypeOf(memObj, Object.getPrototypeOf(performance.memory)), 'get memory', true);
+    if (typeof AudioBuffer !== 'undefined') {
+        replaceMethod(AudioBuffer.prototype, 'getChannelData', function (orig, args) {
+            const data = Reflect.apply(orig, this, args);
+            if (!noisedBuffers.has(data)) {
+                noisedBuffers.add(data);
+                noiseFloats(data, 0xA0D10 + (args[0] | 0));
+            }
+            return data;
+        });
+        replaceMethod(AudioBuffer.prototype, 'copyFromChannel', function (orig, args) {
+            try { this.getChannelData(args[1]); } catch (e) { /* native call reports it */ }
+            return Reflect.apply(orig, this, args);
+        });
     }
-    if (!isWorker && navigator.connection) {
-        const conn = {
-            downlink: 10,
-            effectiveType: '4g',
-            rtt: 50,
-            saveData: false,
-            onchange: null
-        };
-        hookFunction(Navigator.prototype, 'connection', () => Object.setPrototypeOf(conn, NetworkInformation.prototype), 'get connection', true);
+    if (typeof AnalyserNode !== 'undefined') {
+        replaceMethod(AnalyserNode.prototype, 'getFloatFrequencyData', function (orig, args) {
+            const r = Reflect.apply(orig, this, args);
+            if (args[0] instanceof Float32Array) noiseFloats(args[0], 0xF4E0);
+            return r;
+        });
     }
 
-    // === 13. CSS RESISTANCE ===
-    if (!isWorker && window.CSS && CSS.supports) {
-        const oCS = CSS.supports;
-        CSS.supports = function(feat) {
-            if (feat && typeof feat === 'string' && feat.includes('font-family')) return true;
-            return oCS.apply(this, arguments);
+    // === SVG TEXT METRICS ====================================================
+    // Rust launcher: --fingerprinting-client-rects-noise covers this natively.
+    if (!__TORE_NATIVE__) {
+        if (typeof SVGGraphicsElement !== 'undefined') {
+            replaceMethod(SVGGraphicsElement.prototype, 'getBBox', function (orig, args) {
+                const box = Reflect.apply(orig, this, args);
+                const j = (mix(seed, strHash(this.textContent || '') + 101) / 4294967296 - 0.5) * 1e-4;
+                try { box.width += j; box.height += j; } catch (e) { /* read-only rect */ }
+                return box;
+            });
+        }
+        if (typeof SVGTextContentElement !== 'undefined') {
+            replaceMethod(SVGTextContentElement.prototype, 'getComputedTextLength', function (orig, args) {
+                const len = Reflect.apply(orig, this, args);
+                return len + (mix(seed, strHash(this.textContent || '') + 102) / 4294967296 - 0.5) * 1e-4;
+            });
+        }
+    }
+
+    // === TIMEZONE FALLBACK (Torelium.ps1 / Windows only) =====================
+    // The Rust launcher sets TZ natively, which also covers workers and needs
+    // no hooks. Without it, keep Intl and Date on the profile's zone.
+    if (!__TORE_NATIVE__) {
+        const [targetLocale, targetTZ] = LOCATIONS[__TORE_LOC__] || LOCATIONS[0];
+        const OrigDTF = Intl.DateTimeFormat;
+        const DTF = function DateTimeFormat(locales, options) {
+            const opts = Object.assign({}, options);
+            if (opts.timeZone === undefined) opts.timeZone = targetTZ;
+            return new OrigDTF(locales === undefined ? targetLocale : locales, opts);
         };
-        spoofedFunctions.set(CSS.supports, 'function supports() { [native code] }');
+        Object.defineProperty(DTF, 'prototype', { value: OrigDTF.prototype });
+        Object.defineProperty(DTF, 'length', { value: 0 });
+        DTF.supportedLocalesOf = OrigDTF.supportedLocalesOf;
+        nativeSource.set(DTF, 'function DateTimeFormat() { [native code] }');
+        Object.defineProperty(Intl, 'DateTimeFormat', {
+            ...Object.getOwnPropertyDescriptor(Intl, 'DateTimeFormat'), value: DTF
+        });
+
+        const offsetFormatter = new OrigDTF('en-US', {
+            timeZone: targetTZ, hourCycle: 'h23',
+            year: 'numeric', month: 'numeric', day: 'numeric',
+            hour: 'numeric', minute: 'numeric', second: 'numeric'
+        });
+        replaceMethod(Date.prototype, 'getTimezoneOffset', function (orig, args) {
+            const real = Reflect.apply(orig, this, args); // throws on non-Date like native
+            const t = this.getTime();
+            if (Number.isNaN(t)) return real;
+            const p = {};
+            for (const part of offsetFormatter.formatToParts(t)) p[part.type] = +part.value;
+            const asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+            return Math.round((t - (t % 1000) - asUTC) / 60000);
+        });
     }
 })();
-

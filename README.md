@@ -25,11 +25,30 @@ Torelium is a high-privacy, anti-fingerprinting browser suite designed to bypass
 
 ## 🚀 Getting Started
 
-### Prerequisites
-- **Windows OS**
-- **PowerShell 5.1 or Core (pwsh)**
+### Linux / macOS (Rust launcher)
+Requires a Rust toolchain (`rustup`), x86_64 or aarch64.
 
-### Installation
+```sh
+cargo build --release
+./target/release/torelium                 # random region
+./target/release/torelium --region de --match-exit   # German locale/timezone + German exit node
+./target/release/torelium --help
+```
+
+On first run the launcher downloads the **Tor Expert Bundle** (and **Helium**, unless it is
+already installed) into `~/.local/share/torelium` (macOS: `~/Library/Application Support/torelium`)
+and verifies each archive against a pinned SHA256 before unpacking. Override the location with
+`TORELIUM_HOME`, or point at existing binaries with `--helium <path>` / `--tor <path>`.
+
+What the launcher does natively (no JS hooks needed):
+- Tor on free random ports, cookie-authenticated control port, owned by the launcher process.
+- Timezone via `TZ`, language via `--lang` + `intl.accept_languages`, so pages, iframes **and workers** agree.
+- All traffic, loopback included, goes through Tor; local DNS resolution is disabled.
+- Helium's engine-level noise for measureText / client rects is switched on.
+- The extension talks to Tor through a **native messaging host** (the same binary), not an HTTP port.
+
+### Windows (PowerShell launcher)
+- **Windows OS**, **PowerShell 5.1 or Core (pwsh)**
 1.  Clone the repository or download the source code.
 2.  Open a terminal in the project directory.
 3.  Run the launcher:
@@ -45,7 +64,8 @@ Torelium is a high-privacy, anti-fingerprinting browser suite designed to bypass
 - Use the **Torelium Extension** (pinned in the toolbar) to request a **New Tor Identity** or check your connection status.
 
 ## 📁 Project Structure
-- `Torelium.ps1`: Main PowerShell orchestrator.
+- `src/`: Rust launcher + native messaging host (Linux / macOS).
+- `Torelium.ps1`: PowerShell orchestrator (Windows).
 - `Torelium.Bridge.ps1`: Local HTTP bridge (separate process, Tor control relay).
 - `extension/`: Source code for the Torelium Stealth Extension.
 - `tor/`: (Generated) Local Tor binaries.

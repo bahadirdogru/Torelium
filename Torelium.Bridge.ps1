@@ -178,8 +178,14 @@ try {
                     try {
                         $spoofFile = Join-Path $ExtPath "spoof.js"
                         if (Test-Path $spoofFile) {
-                            (Get-Content $spoofFile) -replace "const __TORE_SEED__ = \d+;","const __TORE_SEED__ = $seed;" | Set-Content $spoofFile
-                            $result = @{ success = $true; message = "Seed updated" }
+                            $content = Get-Content $spoofFile -Raw
+                            $gen = 0
+                            if ($content -match "const __TORE_GEN__ = (\d+);") { $gen = [int]$matches[1] }
+                            $content = $content -replace "const __TORE_SEED__ = \d+;","const __TORE_SEED__ = $seed;" -replace "const __TORE_GEN__ = \d+;","const __TORE_GEN__ = $($gen + 1);"
+                            Set-Content -Path $spoofFile -Value $content -NoNewline
+                            $genFile = "spoof.$($gen + 1).js"
+                            Set-Content -Path (Join-Path $ExtPath $genFile) -Value $content -NoNewline
+                            $result = @{ success = $true; message = "Seed updated"; file = $genFile }
                         } else {
                             $result = @{ success = $false; message = "spoof.js not found" }
                         }

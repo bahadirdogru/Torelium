@@ -203,3 +203,23 @@ CreepJS üzerinde yapılan kapsamlı testler neticesinde tespit edilen "Yalan (L
 | Message Sender Kontrolü | ✅ Çözüldü | sender.id doğrulaması eklendi |
 | Hata Mesajı Sızıntısı | ✅ Çözüldü | Bridge detaylı hata mesajı döner |
 | .gitignore Güvenliği | ✅ Çözüldü | *.env, *.key, *.pem, credentials* eklendi |
+
+## 🦀 v8.0 — Rust Başlatıcı (Linux / macOS) ve Eklenti Sadeleştirmesi
+
+### Başlatıcı (`src/`)
+*   `torelium` tek binary: Tor Expert Bundle 16.0.3 ve Helium 0.22.7.1 sabit SHA256 ile indirilir (`src/assets.rs`); sistemde Helium varsa o kullanılır.
+*   Tor boş rastgele portlarda, `__OwningControllerProcess` ile başlatıcıya bağlı çalışır; bootstrap kontrol portundan (`status/bootstrap-phase`) izlenir. Yalnızca kendi Tor süreci kapatılır (sistemdeki Tor Browser'a dokunulmaz).
+*   Köprü: `torelium native-host` (Chrome Native Messaging). Profil içindeki `NativeMessagingHosts/` dizinine yazılır; port/token/CORS yoktur. Komutlar: `ping`, `newnym`, `country`, `newseed`.
+*   Bölge (saat dilimi + dil) native olarak ayarlanır: `TZ` ortam değişkeni, `--lang`, `intl.accept_languages`. `--match-exit` ile Tor çıkış ülkesi bölgeyle eşlenir.
+*   Loopback dahil tüm trafik Tor'dan geçer (`--proxy-bypass-list=<-loopback>`), yerel DNS kapalıdır (`--host-resolver-rules`).
+
+### Eklenti
+*   UA, platform, client hints ve diller artık spoof edilmez: JS'ten verilen değerler TLS/HTTP2/font katmanıyla hiçbir zaman tutarlı olamaz (eski havuz Chrome 122–125 bildiriyordu, motor 158). DNR başlık yeniden yazımı kaldırıldı.
+*   Helium canvas/ses/`hardwareConcurrency` için motor seviyesinde gürültü uygular (worker'larda da tutarlı). Rust modunda çekirdek/bellek, measureText ve SVG hook'ları kapalıdır; yerine `--fingerprinting-*-noise` bayrakları kullanılır.
+*   Hook'lar method-shorthand/accessor olarak oluşturulur (prototype yok, `new` ile çağrılamaz, doğru `name`/`length`); orijinal getter önce çağrıldığı için `Navigator.prototype` üzerinden okuma native gibi `Illegal invocation` fırlatır.
+*   Kaldırılanlar: `console.log` çağrıları, `web_accessible_resources` (sabit ID ile eklenti tespiti), `Error.prepareStackTrace`, `Object.prototype.toString` hook'u, `getComputedStyle` Proxy'si, sahte `enumerateDevices`/`Permissions`/`connection`/`performance.memory`, ölü Worker kodu, 500 ms CDP döngüsü.
+*   Canvas gürültüsü: piksel başına PRNG oluşturmak yerine durumsuz hash; yalnızca görünür piksellerin ~1/32'si; `toDataURL`/`toBlob`/`convertToBlob` aynı gürültüyü verir.
+*   Yeni donanım kimliği: `chrome.runtime.reload()` `--load-extension` ile yüklenen eklentiyi tamamen kaldırdığı için kullanılmaz. Köprü her nesli `spoof.<n>.js` olarak yazar, dinamik content script olarak kaydedilir; `__TORE_GEN__`/`__TORE_KEY__` el sıkışması en yeni neslin kazanmasını sağlar. Çerezler ve site verisi `browsingData` ile silinir.
+*   MV3 service worker durumu (sayaçlar, CreepJS özeti, derin tarama) `chrome.storage`'da tutulur.
+*   Bilinen kısıt: content script'ler worker'larda çalışmaz; ekran ve WebGL renderer değerleri worker içinde (OffscreenCanvas) gerçek değerleri gösterir.
+

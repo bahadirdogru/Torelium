@@ -282,7 +282,8 @@ $spoofExtension = New-SpoofExtension $script:profilePath $bridgeToken
 
 $initialSeed = Get-Random -Maximum 2147483647
 $spoofFile = Join-Path $spoofExtension "spoof.js"
-(Get-Content $spoofFile) -replace "const __TORE_SEED__ = \d+;","const __TORE_SEED__ = $initialSeed;" | Set-Content $spoofFile
+$sessionKey = [guid]::NewGuid().ToString('N')
+(Get-Content $spoofFile) -replace "const __TORE_SEED__ = \d+;","const __TORE_SEED__ = $initialSeed;" -replace "const __TORE_KEY__ = '[^']*';","const __TORE_KEY__ = '$sessionKey';" | Set-Content $spoofFile
 
 $defaultDir = Join-Path $script:profilePath "Default"
 New-Item -ItemType Directory -Path $defaultDir -Force | Out-Null

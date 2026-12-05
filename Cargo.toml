@@ -1,0 +1,26 @@
+[package]
+name = "torelium"
+version = "8.0.0"
+edition = "2021"
+description = "Tor + Helium privacy browser launcher (Linux / macOS)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+ctrlc = { version = "3", features = ["termination"] }
+dirs = "6"
+fastrand = "2"
+flate2 = "1"
+hex = "0.4"
+liblzma = { version = "0.4", features = ["static"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
