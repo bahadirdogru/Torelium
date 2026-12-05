@@ -221,5 +221,7 @@ CreepJS üzerinde yapılan kapsamlı testler neticesinde tespit edilen "Yalan (L
 *   Canvas gürültüsü: piksel başına PRNG oluşturmak yerine durumsuz hash; yalnızca görünür piksellerin ~1/32'si; `toDataURL`/`toBlob`/`convertToBlob` aynı gürültüyü verir.
 *   Yeni donanım kimliği: `chrome.runtime.reload()` `--load-extension` ile yüklenen eklentiyi tamamen kaldırdığı için kullanılmaz. Köprü her nesli `spoof.<n>.js` olarak yazar, dinamik content script olarak kaydedilir; `__TORE_GEN__`/`__TORE_KEY__` el sıkışması en yeni neslin kazanmasını sağlar. Çerezler ve site verisi `browsingData` ile silinir.
 *   MV3 service worker durumu (sayaçlar, CreepJS özeti, derin tarama) `chrome.storage`'da tutulur.
-*   Bilinen kısıt: content script'ler worker'larda çalışmaz; ekran ve WebGL renderer değerleri worker içinde (OffscreenCanvas) gerçek değerleri gösterir.
+*   `matchMedia`: `device-width`/`device-height`/`device-aspect-ratio` ifadeleri (min/max, aralık sözdizimi, px/em/oran) sahte ekrana göre değerlendirilip sabit doğru/yanlış ifadeyle değiştirilir; `MediaQueryList.media` orijinal sorgunun native serileştirmesini döndürür.
+*   Kontrol paneli (`checklist.js`): ölçümler `probe.js` ile Tor üzerinden açılan gerçek bir sayfada (check.torproject.org) yapılır; sabit beklenen değerler yerine tutarlılık kontrol edilir (bölge ↔ saat dilimi/dil, sayfa ↔ iframe ↔ worker, UA ↔ client hints, gerçek WebRTC ICE adayları, hook'ların native görünmesi).
+*   Bilinen kısıtlar: content script'ler worker'larda çalışmaz, WebGL renderer worker içinde (OffscreenCanvas) gerçek değeri gösterir. Stylesheet `@media` kuralları JS'ten değiştirilemez (`device-*` özellikleri kullanımdan kalkmıştır).
 

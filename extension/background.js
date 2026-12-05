@@ -7,6 +7,8 @@
 //  * Torelium.ps1 (Windows): legacy mode. HTTP bridge on 127.0.0.1:9060, PAC
 //    proxy and CDP timezone override.
 
+importScripts('probe.js');
+
 const NATIVE_HOST = 'com.torelium.bridge';
 const HTTP_BRIDGE = 'http://127.0.0.1:9060';
 const SKIP_URL = /^(chrome|chrome-extension|helium|devtools|about|edge):/;
@@ -26,7 +28,10 @@ const configReady = (async () => {
         return m ? m[1] : dflt;
     };
     const loc = LOCATIONS[parseInt(num('__TORE_LOC__', '0'), 10)] || LOCATIONS[0];
-    return { native: num('__TORE_NATIVE__', 'false') === 'true', locale: loc[0], timezone: loc[1] };
+    return {
+        native: num('__TORE_NATIVE__', 'false') === 'true',
+        locale: loc[0], timezone: loc[1], country: loc[0].split('-')[1]
+    };
 })();
 
 // ===== PERSISTENT STATE =====
@@ -190,7 +195,50 @@ async function onCreepScraped(data, tabId) {
 }
 
 // ===== MESSAGES =====
+// ===== CHECKLIST PROBE =====
+// The checklist page itself is a chrome-extension:// page where spoof.js does
+// not run, so measurements are taken in a real (Tor-routed) page instead.
+const PROBE_URL = 'https://check.torproject.org/';
+
+function waitForTabComplete(tabId, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const done = (fn, arg) => {
+            clearTimeout(timer);
+            chrome.tabs.onUpdated.removeListener(onUpdated);
+            fn(arg);
+        };
+        const onUpdated = (id, info) => { if (id === tabId && info.status === 'complete') done(resolve); };
+        const timer = setTimeout(() => done(reject, new Error('Test sayfası zaman aşımına uğradı')), timeoutMs);
+        chrome.tabs.onUpdated.addListener(onUpdated);
+        chrome.tabs.get(tabId).then(t => { if (t.status === 'complete' && t.url.startsWith(PROBE_URL)) done(resolve); }, () => {});
+    });
+}
+
+async function runProbe() {
+    const tab = await chrome.tabs.create({ url: PROBE_URL, active: false });
+    try {
+        await waitForTabComplete(tab.id, 60000);
+        const [injection] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id }, world: 'MAIN', func: torProbe, args: [chrome.runtime.id]
+        });
+        return { ok: true, probe: injection.result };
+    } catch (e) {
+        return { ok: false, error: String(e && e.message || e) };
+    } finally {
+        chrome.tabs.remove(tab.id).catch(() => {});
+    }
+}
+
 const handlers = {
+    async getStatus() {
+        const [cfg, ping, policy] = await Promise.all([
+            configReady,
+            bridge('ping'),
+            chrome.privacy.network.webRTCIPHandlingPolicy.get({})
+        ]);
+        return { cfg, bridgeOk: !!(ping && ping.success), webrtcPolicy: policy.value };
+    },
+    runProbe,
     async getCircuitInfo() {
         const [ipInfo, st] = await Promise.all([
             getTorExitIP(), state.get(['newnymCount', 'hwChangeCount', 'creepSummary'])

@@ -10,6 +10,7 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("manifest.json", include_bytes!("../extension/manifest.json")),
     ("background.js", include_bytes!("../extension/background.js")),
     ("spoof.js", include_bytes!("../extension/spoof.js")),
+    ("probe.js", include_bytes!("../extension/probe.js")),
     ("popup.html", include_bytes!("../extension/popup.html")),
     ("popup.js", include_bytes!("../extension/popup.js")),
     ("checklist.html", include_bytes!("../extension/checklist.html")),

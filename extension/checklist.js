@@ -1,28 +1,13 @@
 // ============================================================
 // Torelium · Gizlilik Kontrol Paneli - checklist.js
-// Bu sayfa chrome-extension:// context'inde çalışır.
-// spoof.js bu sayfada aktif DEĞİLDİR → gerçek tarayıcı
-// değerleri okunur ve beklenen (spoofed) değerlerle karşılaştırılır.
+//
+// Bu sayfa chrome-extension:// bağlamında çalışır ve burada spoof.js aktif
+// değildir. Bu yüzden ölçümler arka planda Tor üzerinden açılan gerçek bir
+// sayfada (check.torproject.org) probe.js ile yapılır. Sabit "beklenen"
+// değerler yerine tutarlılık kontrol edilir: bölge ↔ saat dilimi/dil,
+// sayfa ↔ iframe ↔ worker, UA ↔ client hints, hook'ların native görünmesi.
 // ============================================================
 
-// Beklenen (spoofed) değerler — spoof.js ile senkronize tutulmalı
-const EXPECTED = {
-    webdriver: false,
-    hardwareConcurrency: 8,
-    deviceMemory: 8,
-    platform: 'Win32',
-    vendor: 'Google Inc.',
-    maxTouchPoints: 0,
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7632.116 Safari/537.36',
-    languages: ['en-US', 'en'],
-    screenW: 1920,
-    screenH: 1080,
-    timezone: 'America/New_York',
-    webgl_vendor: 'NVIDIA Corporation',
-    webgl_renderer: 'NVIDIA GeForce RTX 3060',
-};
-
-function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 function escapeHtml(str) {
     const d = document.createElement('div');
     d.textContent = String(str);
@@ -32,244 +17,196 @@ function trunc(val, n = 50) {
     const s = String(val);
     return s.length > n ? s.slice(0, n) + '…' : s;
 }
+function send(action) {
+    return new Promise((resolve) => {
+        chrome.runtime.sendMessage({ action }, (res) => resolve(chrome.runtime.lastError ? null : res));
+    });
+}
+const same = (...vals) => vals.every(v => JSON.stringify(v) === JSON.stringify(vals[0]));
+const fmt = (v) => v === null || v === undefined ? '—' : Array.isArray(v) ? v.join(', ') : String(v);
 
-// ---- Individual checks ----
-function checks() {
+const CH_PLATFORM = { Win32: 'Windows', MacIntel: 'macOS' };
+const chPlatformOf = (platform) => CH_PLATFORM[platform] || (/^Linux/.test(platform) ? 'Linux' : null);
+const GL_BACKEND = { Windows: /Direct3D|D3D/, macOS: /Metal|OpenGL/, Linux: /OpenGL|Vulkan|Mesa/ };
+
+// ---- Checks ----
+function networkChecks(status, circuit, probe) {
     const results = [];
+    const cfg = status.cfg;
 
-    // 1. WebDriver
     results.push({
-        icon: '🤖', title: 'WebDriver Tespiti',
-        category: 'Bot Koruması',
-        status: navigator.webdriver === false ? 'pass' : 'fail',
+        icon: '🧅', title: 'Tor Bağlantısı', category: 'Tor & Ağ',
+        status: circuit && circuit.isTor ? 'pass' : 'fail',
         rows: [
-            { label: 'Gerçek Değer', value: String(navigator.webdriver), good: navigator.webdriver === false },
-            { label: 'Beklenen',     value: 'false', neutral: true },
+            { label: 'Çıkış IP', value: circuit && circuit.ip || 'alınamadı', good: !!(circuit && circuit.isTor), bad: !(circuit && circuit.isTor) },
+            { label: 'Çıkış Ülkesi', value: circuit && circuit.country ? `${circuit.flag} ${circuit.country}` : '—', neutral: true },
+            { label: 'Yeni devre', value: String(circuit ? circuit.count : 0), neutral: true }
         ]
     });
 
-    // 2. Platform
     results.push({
-        icon: '💻', title: 'Platform',
-        category: 'Navigator Spoofing',
-        status: navigator.platform === EXPECTED.platform ? 'pass' : 'fail',
+        icon: '🌉', title: 'Tor Köprüsü', category: 'Tor & Ağ',
+        status: status.bridgeOk ? 'pass' : 'fail',
         rows: [
-            { label: 'Gerçek Değer', value: navigator.platform, good: navigator.platform === EXPECTED.platform },
-            { label: 'Beklenen',     value: EXPECTED.platform, neutral: true },
+            { label: 'Durum', value: status.bridgeOk ? 'Yanıt veriyor' : 'Ulaşılamıyor', good: status.bridgeOk, bad: !status.bridgeOk },
+            { label: 'Mod', value: cfg.native ? 'Rust başlatıcı (native messaging)' : 'Torelium.ps1 (HTTP 127.0.0.1:9060)', neutral: true }
         ]
     });
 
-    // 3. User-Agent
-    const uaMatch = navigator.userAgent === EXPECTED.userAgent;
+    const exitMatch = circuit && circuit.country && circuit.country.toUpperCase() === cfg.country;
     results.push({
-        icon: '🌐', title: 'User-Agent',
-        category: 'Navigator Spoofing',
-        status: uaMatch ? 'pass' : 'warn',
+        icon: '🗺️', title: 'Çıkış Ülkesi ↔ Bölge', category: 'Tor & Ağ',
+        status: exitMatch ? 'pass' : 'warn',
         rows: [
-            { label: 'Gerçek Değer', value: trunc(navigator.userAgent, 55), good: uaMatch },
-            { label: 'Beklenen',     value: trunc(EXPECTED.userAgent, 55), neutral: true },
+            { label: 'Bölge', value: `${cfg.country} (${cfg.locale}, ${cfg.timezone})`, neutral: true },
+            { label: 'Çıkış', value: circuit && circuit.country || '—', good: exitMatch, warn: !exitMatch },
+            ...(exitMatch ? [] : [{ label: 'İpucu', value: cfg.native ? 'torelium --match-exit ile eşleyin' : 'IP konumu saat dilimiyle uyuşmuyor', warn: true }])
         ]
     });
 
-    // 4. Hardware Concurrency
-    const coresOk = navigator.hardwareConcurrency === EXPECTED.hardwareConcurrency;
+    const rtc = probe ? probe.webrtc : null;
+    const policyOk = status.webrtcPolicy === 'disable_non_proxied_udp';
+    const leaks = rtc && rtc.leaks ? rtc.leaks : [];
     results.push({
-        icon: '⚙️', title: 'CPU Çekirdek Sayısı',
-        category: 'Donanım Profili',
-        status: coresOk ? 'pass' : 'fail',
+        icon: '📡', title: 'WebRTC IP Sızıntısı', category: 'Tor & Ağ',
+        status: leaks.length ? 'fail' : policyOk && rtc && !rtc.error ? 'pass' : 'warn',
         rows: [
-            { label: 'Gerçek Değer', value: String(navigator.hardwareConcurrency), good: coresOk },
-            { label: 'Beklenen',     value: String(EXPECTED.hardwareConcurrency), neutral: true },
+            { label: 'Politika', value: status.webrtcPolicy, good: policyOk, bad: !policyOk },
+            { label: 'ICE adayı', value: rtc ? (rtc.error ? `test hatası: ${rtc.error}` : String(rtc.count)) : '—', neutral: true },
+            { label: 'Sızan adres', value: leaks.length ? leaks.join(', ') : 'yok', good: !leaks.length, bad: !!leaks.length }
+        ]
+    });
+    return results;
+}
+
+function pageChecks(cfg, p) {
+    const results = [];
+    const w = p.worker || {};
+
+    // Region
+    const tzOk = p.timeZone === cfg.timezone && (!p.worker || w.timeZone === cfg.timezone);
+    const offsetOk = p.dateOffset === p.intlOffset;
+    results.push({
+        icon: '🕐', title: 'Saat Dilimi', category: 'Bölge Tutarlılığı',
+        status: tzOk && offsetOk ? 'pass' : 'fail',
+        rows: [
+            { label: 'Beklenen', value: cfg.timezone, neutral: true },
+            { label: 'Sayfa', value: fmt(p.timeZone), good: p.timeZone === cfg.timezone, bad: p.timeZone !== cfg.timezone },
+            { label: 'Worker', value: fmt(w.timeZone), good: w.timeZone === cfg.timezone, bad: w.timeZone !== cfg.timezone },
+            { label: 'Date ↔ Intl ofseti', value: `${p.dateOffset} / ${p.intlOffset} dk`, good: offsetOk, bad: !offsetOk }
         ]
     });
 
-    // 5. Device Memory
-    const memOk = navigator.deviceMemory === EXPECTED.deviceMemory;
+    const lang0 = p.languages[0];
+    const langOk = lang0 === cfg.locale && (!p.worker || same(w.languages, p.languages));
+    const intlOk = typeof p.intlLocale === 'string' && p.intlLocale.split('-')[0] === cfg.locale.split('-')[0];
     results.push({
-        icon: '🧠', title: 'Bellek (deviceMemory)',
-        category: 'Donanım Profili',
-        status: memOk ? 'pass' : 'fail',
+        icon: '🌍', title: 'Dil', category: 'Bölge Tutarlılığı',
+        status: langOk ? (intlOk ? 'pass' : 'warn') : 'fail',
         rows: [
-            { label: 'Gerçek Değer', value: String(navigator.deviceMemory), good: memOk },
-            { label: 'Beklenen',     value: String(EXPECTED.deviceMemory), neutral: true },
+            { label: 'Beklenen', value: cfg.locale, neutral: true },
+            { label: 'navigator.languages', value: fmt(p.languages), good: lang0 === cfg.locale, bad: lang0 !== cfg.locale },
+            { label: 'Worker', value: fmt(w.languages), good: same(w.languages, p.languages), bad: !same(w.languages, p.languages) },
+            { label: 'Intl yerel ayarı', value: fmt(p.intlLocale), good: intlOk, warn: !intlOk }
         ]
     });
 
-    // 6. Languages
-    const langOk = JSON.stringify([...navigator.languages]) === JSON.stringify(EXPECTED.languages);
+    // Browser identity
+    const expectedCh = chPlatformOf(p.platform);
+    const versionOk = !p.chMajor || p.uaMajor === p.chMajor;
+    const platformOk = !p.chPlatform || p.chPlatform === expectedCh;
+    const workerUaOk = !p.worker || w.userAgent === p.userAgent;
+    const headless = /Headless/.test(p.userAgent);
     results.push({
-        icon: '🌍', title: 'Dil (languages)',
-        category: 'Lokalizasyon',
-        status: langOk ? 'pass' : 'fail',
+        icon: '🌐', title: 'User-Agent ↔ Client Hints', category: 'Tarayıcı Kimliği',
+        status: versionOk && platformOk && workerUaOk && !headless ? 'pass' : 'fail',
         rows: [
-            { label: 'Gerçek Değer', value: [...navigator.languages].join(', '), good: langOk },
-            { label: 'Beklenen',     value: EXPECTED.languages.join(', '), neutral: true },
+            { label: 'User-Agent', value: trunc(p.userAgent, 55), good: !headless, bad: headless },
+            { label: 'Sürüm (UA / CH)', value: `${fmt(p.uaMajor)} / ${fmt(p.chMajor)}`, good: versionOk, bad: !versionOk },
+            { label: 'Platform (JS / CH)', value: `${p.platform} / ${fmt(p.chPlatform)}`, good: platformOk, bad: !platformOk },
+            { label: 'Worker UA', value: workerUaOk ? 'aynı' : 'farklı', good: workerUaOk, bad: !workerUaOk }
         ]
     });
 
-    // 7. Vendor
-    const vendorOk = navigator.vendor === EXPECTED.vendor;
     results.push({
-        icon: '🏷️', title: 'Navigator Vendor',
-        category: 'Navigator Spoofing',
-        status: vendorOk ? 'pass' : 'fail',
+        icon: '🤖', title: 'WebDriver Tespiti', category: 'Tarayıcı Kimliği',
+        status: p.webdriver === false ? 'pass' : 'fail',
+        rows: [{ label: 'navigator.webdriver', value: String(p.webdriver), good: p.webdriver === false, bad: p.webdriver !== false }]
+    });
+
+    // Hardware
+    const hw = (o) => o ? `${o.cores} çekirdek / ${o.memory} GB` : '—';
+    const hwSame = !!p.worker && !!p.iframe &&
+        same([p.main.cores, p.main.memory], [p.iframe.cores, p.iframe.memory], [w.cores, w.memory]);
+    results.push({
+        icon: '⚙️', title: 'CPU / Bellek Tutarlılığı', category: 'Donanım Profili',
+        status: hwSame ? 'pass' : cfg.native ? 'fail' : 'warn',
         rows: [
-            { label: 'Gerçek Değer', value: navigator.vendor, good: vendorOk },
-            { label: 'Beklenen',     value: EXPECTED.vendor, neutral: true },
+            { label: 'Sayfa', value: hw(p.main), neutral: true },
+            { label: 'iframe', value: hw(p.iframe), good: same(p.iframe, { cores: p.main.cores, memory: p.main.memory }), bad: !same(p.iframe, { cores: p.main.cores, memory: p.main.memory }) },
+            { label: 'Worker', value: hw(p.worker), good: hwSame, bad: !hwSame },
+            ...(hwSame || cfg.native ? [] : [{ label: 'Not', value: 'PS1 modunda JS değerleri worker\'a ulaşmaz', warn: true }])
         ]
     });
 
-    // 8. maxTouchPoints
-    const touchOk = navigator.maxTouchPoints === EXPECTED.maxTouchPoints;
+    const s = p.screen;
+    const fits = s.availWidth <= s.width && s.availHeight <= s.height && s.outerWidth <= s.width && s.outerHeight <= s.height;
+    const mqOk = s.mqSize && s.mqRange;
+    const mqTextOk = s.mqMediaText === `(max-device-width: ${s.width}px)`;
     results.push({
-        icon: '👆', title: 'Touch Points',
-        category: 'Donanım Profili',
-        status: touchOk ? 'pass' : 'warn',
+        icon: '🖥️', title: 'Ekran', category: 'Donanım Profili',
+        status: fits && mqOk && mqTextOk ? 'pass' : 'warn',
         rows: [
-            { label: 'Gerçek Değer', value: String(navigator.maxTouchPoints), good: touchOk },
-            { label: 'Beklenen',     value: String(EXPECTED.maxTouchPoints), neutral: true },
+            { label: 'Ekran', value: `${s.width}×${s.height}`, neutral: true },
+            { label: 'Kullanılabilir', value: `${s.availWidth}×${s.availHeight}`, good: fits, warn: !fits },
+            { label: 'Pencere', value: `${s.outerWidth}×${s.outerHeight} (DPR ${s.dpr})`, good: fits, warn: !fits },
+            { label: 'CSS media query', value: mqOk ? 'eşleşiyor' : 'gerçek ekranı gösteriyor', good: mqOk, warn: !mqOk },
+            { label: 'MediaQueryList.media', value: mqTextOk ? 'orijinal metin' : trunc(s.mqMediaText, 40), good: mqTextOk, warn: !mqTextOk }
         ]
     });
 
-    // 9. Screen
-    const swOk = screen.width === EXPECTED.screenW;
-    const shOk = screen.height === EXPECTED.screenH;
+    const gl = p.main.gl;
+    const backend = GL_BACKEND[expectedCh];
+    const glPlatformOk = !!gl && (!backend || backend.test(gl.renderer));
+    const glWorkerSame = !w.gl || !gl || w.gl.renderer === gl.renderer;
     results.push({
-        icon: '🖥️', title: 'Ekran Çözünürlüğü',
-        category: 'Donanım Profili',
-        status: (swOk && shOk) ? 'pass' : 'fail',
+        icon: '🎮', title: 'WebGL GPU', category: 'Donanım Profili',
+        status: !gl ? 'warn' : !glPlatformOk ? 'fail' : glWorkerSame ? 'pass' : 'warn',
         rows: [
-            { label: 'Gerçek Değer', value: `${screen.width}×${screen.height}`, good: swOk && shOk },
-            { label: 'Beklenen',     value: `${EXPECTED.screenW}×${EXPECTED.screenH}`, neutral: true },
-            { label: 'availWidth',   value: `${screen.availWidth}×${screen.availHeight}`, good: true },
+            { label: 'Vendor', value: gl ? trunc(gl.vendor, 45) : 'WebGL yok', neutral: true },
+            { label: 'Renderer', value: gl ? trunc(gl.renderer, 45) : '—', good: glPlatformOk, bad: !!gl && !glPlatformOk },
+            { label: 'Worker (OffscreenCanvas)', value: w.gl ? trunc(w.gl.renderer, 45) : '—', good: glWorkerSame, warn: !glWorkerSame },
+            ...(glWorkerSame ? [] : [{ label: 'Not', value: 'Eklenti worker içinde çalışamaz (bilinen kısıt)', warn: true }])
         ]
     });
 
-    // 10. Timezone
-    let tz = 'Bilinmiyor';
-    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch(_) {}
-    const tzOk = tz === EXPECTED.timezone;
-
+    // Canvas & masking
+    const c = p.canvas || {};
+    const canvasOk = c.dataUrlStable && c.imageDataStable && c.blankUntouched;
     results.push({
-        icon: '🕐', title: 'Timezone',
-        category: 'Lokalizasyon',
-        status: tzOk ? 'pass' : 'warn',
+        icon: '🎨', title: 'Canvas Gürültüsü', category: 'Canvas & Maskeleme',
+        status: canvasOk ? 'pass' : 'fail',
         rows: [
-            { label: 'Gerçek Değer', value: tz, good: tzOk },
-            { label: 'Beklenen',     value: EXPECTED.timezone, neutral: true },
-            { label: 'CDP Durumu',   value: tzOk ? '✅ Aktif' : '⚠️ Bekleniyor (Sayfayı yenileyin)', bad: !tzOk, good: tzOk }
+            { label: 'toDataURL kararlı', value: c.dataUrlStable ? 'evet' : 'hayır', good: c.dataUrlStable, bad: !c.dataUrlStable },
+            { label: 'getImageData kararlı', value: c.imageDataStable ? 'evet' : 'hayır', good: c.imageDataStable, bad: !c.imageDataStable },
+            { label: 'Boş canvas temiz', value: c.blankUntouched ? 'evet' : 'hayır', good: c.blankUntouched, bad: !c.blankUntouched }
         ]
     });
 
-    // 11. WebGL
-    let wglVendor = 'N/A', wglRenderer = 'N/A';
-    try {
-        const canvas = document.createElement('canvas');
-        const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-        if (gl) {
-            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-            if (dbg) {
-                wglVendor   = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL);
-                wglRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
-            }
-        }
-    } catch(_) {}
-    const wglVOk = wglVendor === EXPECTED.webgl_vendor;
-    const wglROk = wglRenderer === EXPECTED.webgl_renderer;
+    const failed = p.lies.filter(l => !l.ok);
     results.push({
-        icon: '🎮', title: 'WebGL GPU',
-        category: 'Donanım Profili',
-        status: (wglVOk && wglROk) ? 'pass' : wglVendor === 'N/A' ? 'warn' : 'fail',
-        rows: [
-            { label: 'Vendor',    value: trunc(wglVendor, 40),   good: wglVOk },
-            { label: 'Renderer',  value: trunc(wglRenderer, 40), good: wglROk },
-            { label: 'Beklenen',  value: EXPECTED.webgl_renderer, neutral: true },
-        ]
+        icon: '🔗', title: 'Native Maskeleme (Yalan Tespiti)', category: 'Canvas & Maskeleme',
+        status: failed.length ? 'fail' : 'pass',
+        rows: failed.length
+            ? failed.map(l => ({ label: l.label, value: 'tespit edilebilir', bad: true }))
+            : [{ label: 'Kontrol edilen API', value: `${p.lies.length} / ${p.lies.length} native görünüyor`, good: true }]
     });
 
-    // 12. Canvas Noise
-    let canvasNoisy = false;
-    try {
-        const c1 = document.createElement('canvas');
-        c1.width = 200; c1.height = 50;
-        const ctx1 = c1.getContext('2d');
-        ctx1.fillStyle = '#ff0000';
-        ctx1.fillRect(0, 0, 200, 50);
-        ctx1.fillStyle = '#00ff00';
-        ctx1.fillText('Torelium Test 🛡️', 10, 30);
-        const d1 = ctx1.getImageData(0, 0, 200, 50).data;
-
-        const c2 = document.createElement('canvas');
-        c2.width = 200; c2.height = 50;
-        const ctx2 = c2.getContext('2d');
-        ctx2.fillStyle = '#ff0000';
-        ctx2.fillRect(0, 0, 200, 50);
-        ctx2.fillStyle = '#00ff00';
-        ctx2.fillText('Torelium Test 🛡️', 10, 30);
-        const d2 = ctx2.getImageData(0, 0, 200, 50).data;
-
-        // Eğer noise ekleniyorsa her çağrı farklı sonuç verir
-        // Bu sayfada spoof.js çalışmıyor, bu yüzden tutarlı → farklı render ararız
-        // Tutarlıysa "spoof.js bu sayfada çalışmıyor" uyarısı göster
-        canvasNoisy = (d1[d1.length - 1] !== d2[d2.length - 1]);
-    } catch(_) {}
-
     results.push({
-        icon: '🎨', title: 'Canvas Gürültüsü',
-        category: 'Canvas/WebGL',
-        status: 'warn',
-        rows: [
-            { label: 'Durum', value: 'spoof.js extension sayfasında çalışmaz', warn: true },
-            { label: 'Not', value: 'Gerçek sayfalarda aktif (document_start)', neutral: true },
-        ]
+        icon: '🧩', title: 'Eklenti Görünürlüğü', category: 'Canvas & Maskeleme',
+        status: p.extensionExposed ? 'fail' : 'pass',
+        rows: [{ label: 'Sayfadan erişim', value: p.extensionExposed ? 'eklenti dosyaları okunabiliyor' : 'engelli', good: !p.extensionExposed, bad: p.extensionExposed }]
     });
-
-    // 13. WebRTC
-    let rtcOk = false;
-    try {
-        const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-        rtcOk = pc.getConfiguration().iceServers.length === 0 ||
-                JSON.stringify(pc.getConfiguration().iceServers) === '[]';
-        pc.close();
-    } catch(_) {
-        rtcOk = true; // hata = kilitli
-    }
-    results.push({
-        icon: '📡', title: 'WebRTC IP Sızıntısı',
-        category: 'Ağ Güvenliği',
-        status: rtcOk ? 'pass' : 'fail',
-        rows: [
-            { label: 'ICE Servers', value: rtcOk ? 'Boş / Kilitli ✅' : 'Açık ❌', good: rtcOk },
-            { label: 'Privacy API', value: 'disable_non_proxied_udp', neutral: true },
-        ]
-    });
-
-    // 14. toString Proxy
-    let toStringNative = false;
-    try {
-        const s = Function.prototype.toString.toString();
-        toStringNative = s.includes('[native code]');
-    } catch(_) {}
-    results.push({
-        icon: '🔗', title: 'toString() Native Maskeleme',
-        category: 'Bot Koruması',
-        status: toStringNative ? 'pass' : 'fail',
-        rows: [
-            { label: 'toString sonucu', value: toStringNative ? 'native code ✅' : 'Proxy ifşa ❌', good: toStringNative },
-        ]
-    });
-
-    // 15. Audio
-    results.push({
-        icon: '🔊', title: 'AudioContext Gürültüsü',
-        category: 'API Spoofing',
-        status: 'warn',
-        rows: [
-            { label: 'Durum', value: 'Gerçek sayfalarda aktif (document_start)', neutral: true },
-            { label: 'Not', value: 'Bu sayfada spoof.js çalışmaz', warn: true },
-        ]
-    });
-
     return results;
 }
 
@@ -343,45 +280,46 @@ function groupByCategory(results) {
     return groups;
 }
 
-// ---- CreepJS Bridge ----
-async function getCreepData() {
-    return new Promise((resolve) => {
-        chrome.runtime.sendMessage({ action: "getCreepSummary" }, (response) => {
-            resolve(response);
-        });
-    });
-}
-
 async function runChecks() {
     const banner = document.getElementById('summaryBanner');
     const grid = document.getElementById('checkGrid');
-    
-    banner.innerHTML = '<div class="loading"><div class="spinner"></div>Analiz yapılıyor...</div>';
+    const btnRefresh = document.getElementById('btnRefresh');
+    if (btnRefresh) btnRefresh.disabled = true;
+
+    banner.innerHTML = '<div class="loading"><div class="spinner"></div>Test sayfası Tor üzerinden açılıyor...</div>';
     grid.innerHTML = '';
 
-    // Fetch remote data first
-    const creep = await getCreepData();
-    const results = checks();
+    const [status, circuit, creep, probeRes] = await Promise.all([
+        send('getStatus'), send('getCircuitInfo'), send('getCreepSummary'), send('runProbe')
+    ]);
+    if (btnRefresh) btnRefresh.disabled = false;
 
-    // Inject CreepJS summary as priority cards if available
-    if (creep && creep.fpId) {
-        results.unshift({
-            icon: '🕵️', title: 'CreepJS Kimliği (Canlı)',
-            category: 'Gelişmiş Analiz',
-            status: 'pass',
-            rows: [
-                { label: 'FP ID', value: creep.fpId, good: true },
-                { label: 'Stealth Skoru', value: creep.stealthRating || '—', neutral: true }
-            ]
+    if (!status) {
+        banner.innerHTML = '<div class="loading">Arka plan servisine ulaşılamadı.</div>';
+        return;
+    }
+
+    const probe = probeRes && probeRes.ok ? probeRes.probe : null;
+    const results = networkChecks(status, circuit, probe);
+    if (probe) {
+        results.push(...pageChecks(status.cfg, probe));
+    } else {
+        results.push({
+            icon: '🧪', title: 'Sayfa Testleri', category: 'Tarayıcı Kimliği', status: 'fail',
+            rows: [{ label: 'Hata', value: probeRes ? probeRes.error : 'yanıt yok', bad: true }]
         });
+    }
 
+    if (creep && creep.fpId) {
+        const lies = parseInt(creep.liesCount, 10) || 0;
         results.unshift({
-            icon: '🛡️', title: 'CreepJS Güven Özeti',
-            category: 'Gelişmiş Analiz',
-            status: parseInt(creep.liesCount) > 0 ? 'fail' : 'pass',
+            icon: '🛡️', title: 'CreepJS Özeti (Canlı)', category: 'Gelişmiş Analiz',
+            status: lies > 0 ? 'fail' : 'pass',
             rows: [
-                { label: 'Tespit Edilen Yalan', value: creep.liesCount, bad: parseInt(creep.liesCount) > 0, good: parseInt(creep.liesCount) === 0 },
-                { label: 'Headless Durumu', value: creep.headlessRating || '—', neutral: true }
+                { label: 'FP ID', value: trunc(creep.fpId, 24), neutral: true },
+                { label: 'Tespit Edilen Yalan', value: String(lies), bad: lies > 0, good: lies === 0 },
+                { label: 'Headless', value: creep.headlessRating || '—', neutral: true },
+                { label: 'Stealth', value: creep.stealthRating || '—', neutral: true }
             ]
         });
     }

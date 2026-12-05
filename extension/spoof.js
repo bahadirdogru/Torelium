@@ -157,6 +157,65 @@
     replaceGetter(Screen.prototype, 'colorDepth', () => 24);
     replaceGetter(Screen.prototype, 'pixelDepth', () => 24);
 
+    // matchMedia would otherwise reveal the real screen through the device-*
+    // features. Each such feature is evaluated against the spoofed size and
+    // replaced by an always-true / always-false expression; MediaQueryList.media
+    // still reports the page's original text. (Stylesheet @media rules cannot be
+    // reached from JS; device-* features are deprecated and rare there.)
+    const ALWAYS = '(min-width: 0px)', NEVER = '(min-resolution: 1000000dppx)';
+    const toPx = (v) => {
+        const m = /^\s*(-?[\d.]+)\s*(px|em|rem)?\s*$/i.exec(v);
+        return m ? parseFloat(m[1]) * (m[2] && m[2].toLowerCase() !== 'px' ? 16 : 1) : NaN;
+    };
+    const toRatio = (v) => {
+        const m = /^\s*([\d.]+)\s*(?:\/\s*([\d.]+))?\s*$/.exec(v);
+        return m ? parseFloat(m[1]) / (m[2] ? parseFloat(m[2]) : 1) : NaN;
+    };
+    const deviceValue = (f) => f === 'device-width' ? sw : f === 'device-height' ? sh : sw / sh;
+    const parseValue = (f, v) => f === 'device-aspect-ratio' ? toRatio(v) : toPx(v);
+    const compare = (a, op, b) => {
+        const eps = 1e-6;
+        switch (op) {
+            case '<': return a < b - eps;
+            case '<=': return a <= b + eps;
+            case '>': return a > b + eps;
+            case '>=': return a >= b - eps;
+            default: return Math.abs(a - b) <= eps;
+        }
+    };
+    const FLIP = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=' };
+    const DEVICE_FEATURE = /\(\s*(?:(min-|max-)?(device-width|device-height|device-aspect-ratio)\s*(?::\s*([^()]*?))?|(device-width|device-height|device-aspect-ratio)\s*(<=|>=|<|>|=)\s*([^()]*?)|([^()<>=]*?)\s*(<=|>=|<|>|=)\s*(device-width|device-height|device-aspect-ratio))\s*\)/gi;
+    const rewriteMedia = (query) => query.replace(DEVICE_FEATURE, (all, pre, f1, v1, f2, op2, v2, v3, op3, f3) => {
+        let feature, op, raw;
+        if (f1) {
+            feature = f1.toLowerCase();
+            if (v1 === undefined) return ALWAYS; // boolean context: screen size is non-zero
+            raw = v1; op = pre ? (pre.toLowerCase() === 'min-' ? '>=' : '<=') : '=';
+        } else if (f2) {
+            feature = f2.toLowerCase(); op = op2; raw = v2;
+        } else {
+            feature = f3.toLowerCase(); op = FLIP[op3]; raw = v3;
+        }
+        const target = parseValue(feature, raw);
+        if (Number.isNaN(target)) return all; // unit we cannot evaluate: leave native
+        return compare(deviceValue(feature), op, target) ? ALWAYS : NEVER;
+    });
+
+    const originalMedia = new WeakMap();
+    replaceMethod(window, 'matchMedia', function (orig, args) {
+        if (args.length === 0) return Reflect.apply(orig, this, args); // native TypeError
+        const query = String(args[0]);
+        const rewritten = rewriteMedia(query);
+        const mql = Reflect.apply(orig, this, [rewritten, ...args.slice(1)]);
+        // Store the browser's own serialization of the original query.
+        if (rewritten !== query) originalMedia.set(mql, Reflect.apply(orig, this, [query]).media);
+        return mql;
+    });
+    replaceGetter(MediaQueryList.prototype, 'media', function (v) {
+        const q = originalMedia.get(this);
+        return q === undefined ? v : q;
+    });
+
     // === CANVAS ==============================================================
     // Flips the low bit of one channel on ~1/32 of the visible pixels. The
     // choice depends only on seed and absolute pixel position, so repeated or
